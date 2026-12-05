@@ -67,6 +67,24 @@ jobs:
           persist-credentials: false
       - run: python3 scripts/test_yoriwake_action.py
       - run: python3 .github/test_check_map_format.py
+      # Every workflow's lint, shellcheck over each run script included: a finding fails the job.
+      # Both pinned and checksum-checked, so a runner-image update cannot turn every pull request red.
+      - name: actionlint
+        if: runner.os == 'Linux'
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 -o actionlint.tar.gz \
+            https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          curl -fsSL --retry 3 -o shellcheck.tar.gz \
+            https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.gz
+          sha256sum -c - <<'SUMS'
+          8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint.tar.gz
+          b7af85e41cc99489dcc21d66c6d5f3685138f06d34651e6d34b42ec6d54fe6f6  shellcheck.tar.gz
+          SUMS
+          tar xzf actionlint.tar.gz actionlint
+          tar xzf shellcheck.tar.gz --strip-components=1 shellcheck-v0.11.0/shellcheck
+          cd "$GITHUB_WORKSPACE"
+          "$RUNNER_TEMP/actionlint" -shellcheck "$RUNNER_TEMP/shellcheck" -pyflakes=
 
   # The real event: a key no run has saved under misses, so the action must read the payload,
   # find no map and record every test.
