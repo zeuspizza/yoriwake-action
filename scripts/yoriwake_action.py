@@ -1,4 +1,4 @@
-"""The decisions the yoriwake action makes outside Gradle.
+"""The decisions the yoriwake action makes outside the build.
 
 Seven subcommands, each run by one step of `action.yml` and each reading its facts from the
 environment:
@@ -7,7 +7,8 @@ environment:
   the restored maps are related to. Answers `history-ready`.
 - `trusted`: on a pull request, write the trusted-map list from the digests a run of the default
   branch uploaded for the restored cache entry; an empty list on anything it cannot establish.
-- `flags`: choose the run's Gradle flags from the event. Answers `kind`, `flags` and `save`.
+- `flags`: choose the run's yoriwake flags from the event, for Gradle or Maven. Answers `kind`,
+  `flags` and `save`.
 - `summary`: write the job summary from the files this run's test tasks wrote, and stage each
   observation report for upload.
 - `digests`: on a run that saved the map, stage every map's digest for upload as the artifact a
@@ -40,13 +41,21 @@ from typing import NamedTuple
 FULL_RUN_LABEL = "yoriwake:full-run"
 
 # The flags this action sets. One named in the action's inputs would change what runs without
-# the action knowing, so such a run records instead. The gradle step in action.yml drops the
-# same flags from the Gradle command in bash; change both together.
+# the action knowing, so such a run records instead. The build step in action.yml drops the
+# same flags from the build command in bash; change both together.
 OWNED_FLAG = re.compile(r"yoriwake\.(select|observe|complement|fullRun|base|trustedMaps)(=|$)")
 
-# Every run states both mode flags on the command line, which outranks gradle.properties and the
-# environment: a `yoriwake.select` there would otherwise make a recording run select.
-OFF = ["-Pyoriwake.select=false", "-Pyoriwake.observe=false"]
+# How each build tool takes a yoriwake flag: Gradle as a project property, Maven as a user
+# property.
+PREFIX = {"gradle": "-P", "maven": "-D"}
+
+
+def off(tool: str = "gradle") -> list:
+    """Both mode flags, stated on every run that does not select: the command line outranks
+    gradle.properties and the environment, where a `yoriwake.select` would otherwise make a
+    recording run select."""
+    return [f"{PREFIX[tool]}yoriwake.select=false", f"{PREFIX[tool]}yoriwake.observe=false"]
+
 
 # Deepening steps for a shallow clone, after the base's own tip: commits from each tip, then all.
 DEPTHS = (1, 50, 500, None)
@@ -108,18 +117,22 @@ def labels(payload):
         return set()
 
 
-def owned_flags(tasks: str, gradle_args: str) -> list:
-    return [token for token in f"{tasks} {gradle_args}".split() if OWNED_FLAG.search(token)]
+def owned_flags(tasks: str, gradle_args: str, maven_args: str = "") -> list:
+    """Whatever the tool: a flag in the other tool's input is as much the user's intent."""
+    words = f"{tasks} {gradle_args} {maven_args}".split()
+    return [token for token in words if OWNED_FLAG.search(token)]
 
 
 def choose_flags(event, payload, *, observe, isolated_capture, default_branch, map_restored,
                  history_ready, job_total, key, tasks, gradle_args, trusted_list,
-                 trusted_listed, trusted_ok) -> Decision:
-    """The run kind, its Gradle flags, and whether the map may be saved, for one event."""
-    capture = OFF + (["-Pyoriwake.isolatedCapture"] if isolated_capture else [])
+                 trusted_listed, trusted_ok, maven_args="", tool="gradle") -> Decision:
+    """The run kind, its build flags, and whether the map may be saved, for one event."""
+    p = PREFIX[tool]
+    unselected = off(tool)
+    capture = unselected + ([f"{p}yoriwake.isolatedCapture"] if isolated_capture else [])
 
     def record(why):
-        return Decision("record", OFF, False, [f"{why}, so this run records every test"])
+        return Decision("record", unselected, False, [f"{why}, so this run records every test"])
 
     # Before the saving events too: a map one leg saved would be restored by the others.
     if job_total > 1 and not key:
@@ -140,16 +153,16 @@ def choose_flags(event, payload, *, observe, isolated_capture, default_branch, m
             why = "the default branch is unknown (set the `default-branch` input)"
         else:
             why = f"{ref} is not the default branch {default}"
-        return Decision("record", OFF, False, [
+        return Decision("record", unselected, False, [
             f"a push to {ref}: {why}, so this run records and saves no map"])
 
     if event != "pull_request":
-        return Decision("record", OFF, False, [
+        return Decision("record", unselected, False, [
             f"the event {event or '(none)'} neither selects nor saves a map: this run records. "
             "The action selects on pull_request and saves on a push to the default branch "
             "or a schedule"])
 
-    named = owned_flags(tasks, gradle_args)
+    named = owned_flags(tasks, gradle_args, maven_args)
     if named:
         return record(f"the inputs name {' '.join(named)}; the action owns those flags")
     base = pull_request_base(payload)
@@ -171,20 +184,20 @@ def choose_flags(event, payload, *, observe, isolated_capture, default_branch, m
     if not trusted_listed:
         return record("the trusted-map list names no map: no run of the default branch vouched "
                       "for the restored maps")
-    # The flags reach Gradle word-split, so a path with whitespace would arrive cut in two and
+    # The flags reach the build word-split, so a path with whitespace would arrive cut in two and
     # fail the build instead of recording.
     if any(c.isspace() for c in trusted_list):
         return record(f"the trusted-map list's path holds whitespace: {trusted_list}")
 
     if observe:
-        flags = ["-Pyoriwake.observe", "-Pyoriwake.select=false"]
+        flags = [f"{p}yoriwake.observe", f"{p}yoriwake.select=false"]
     else:
-        flags = ["-Pyoriwake.select", "-Pyoriwake.observe=false"]
-    flags.append(f"-Pyoriwake.base=origin/{base}")
+        flags = [f"{p}yoriwake.select", f"{p}yoriwake.observe=false"]
+    flags.append(f"{p}yoriwake.base=origin/{base}")
     # The plugin then narrows only from a map the list names.
-    flags.append(f"-Pyoriwake.trustedMaps={trusted_list}")
+    flags.append(f"{p}yoriwake.trustedMaps={trusted_list}")
     if FULL_RUN_LABEL in labels(payload):
-        flags.append("-Pyoriwake.fullRun")
+        flags.append(f"{p}yoriwake.fullRun")
     return Decision("observe" if observe else "select", flags, False, [])
 
 
@@ -676,6 +689,8 @@ def run_flags():
         key=os.environ.get("YORIWAKE_KEY", "").strip(),
         tasks=os.environ.get("YORIWAKE_TASKS", ""),
         gradle_args=os.environ.get("YORIWAKE_GRADLE_ARGS", ""),
+        maven_args=os.environ.get("YORIWAKE_MAVEN_ARGS", ""),
+        tool="maven" if os.environ.get("YORIWAKE_TOOL") == "maven" else "gradle",
         trusted_list=os.environ.get("YORIWAKE_TRUSTED_LIST", ""),
         trusted_listed=listed_any(os.environ.get("YORIWAKE_TRUSTED_LIST", "")),
         trusted_ok=os.environ.get("YORIWAKE_TRUSTED_OUTCOME") == "success",

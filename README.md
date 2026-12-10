@@ -2,9 +2,9 @@
 
 Turns on [yoriwake](https://github.com/zeuspizza/yoriwake) test selection in GitHub Actions with
 one step. It restores the coverage map from the cache, fetches the history selection needs, picks
-yoriwake's flags from the event, runs Gradle, and writes a job summary of what ran and what was
-skipped. Pushes to the default branch run every test and save the map; pull requests restore it
-and select.
+yoriwake's flags from the event, runs Gradle or Maven, and writes a job summary of what ran and
+what was skipped. Pushes to the default branch run every test and save the map; pull requests
+restore it and select.
 
 Nothing it does can skip a test on its own: it only passes flags, and the plugin decides. Every
 step of its own that fails, or cannot tell, leaves a run that records every test. A pull request
@@ -12,8 +12,10 @@ narrows only from a map a run of the default branch recorded.
 
 ## Usage
 
-The build must apply the plugin (`io.github.zeuspizza.yoriwake`), and the runner needs Python 3.8
-or later (every GitHub-hosted runner has it). It is tested on Linux and macOS runners.
+The build must apply the plugin (`io.github.zeuspizza.yoriwake` on Gradle,
+`io.github.zeuspizza:yoriwake-maven-plugin` with `<extensions>true</extensions>` on Maven), and the
+runner needs Python 3.8 or later (every GitHub-hosted runner has it). It is tested on Linux and
+macOS runners.
 
 ```yaml
 on:
@@ -38,6 +40,21 @@ jobs:
       - uses: zeuspizza/yoriwake-action@v0.9.0
 ```
 
+On Maven the same job runs `./mvnw` when the working directory holds it, else `mvn`; the action
+picks Maven when the working directory has a `pom.xml` and no `gradlew`:
+
+```yaml
+      - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+      - uses: zeuspizza/yoriwake-action@v0.9.0
+        with:
+          tasks: verify
+          maven-args: --batch-mode
+```
+
 The default checkout is enough: on a pull request the action fetches the base branch and deepens a
 shallow clone as far as it needs.
 
@@ -55,10 +72,15 @@ asks for one.
 | `pull_request` | `-Pyoriwake.select -Pyoriwake.base=origin/<base> -Pyoriwake.trustedMaps=<list>`, or `-Pyoriwake.observe` in place of `select` with `observe: true`; `-Pyoriwake.fullRun` added when the pull request carries the `yoriwake:full-run` label | never |
 | any other (`pull_request_target`, `issue_comment`, `workflow_dispatch`, `merge_group`, pushes to other branches) | selection off: the run records every test | never, and a warning names the event |
 
+On Maven the flags are the same, as user properties: `-Dyoriwake.select` for `-Pyoriwake.select`,
+and so on.
+
 The action always states every mode flag on the command line (`-Pyoriwake.select=false
 -Pyoriwake.observe=false` when it records, the other one `=false` when it selects or observes), so
 a `yoriwake.select` in `gradle.properties` or the environment never turns its recording run into a
-selecting one.
+selecting one. On Maven, a flag the action sets, named in `MAVEN_ARGS` or the nearest
+`.mvn/maven.config`, makes the run record every test, with a warning, and is taken out of
+`MAVEN_ARGS` for the run.
 
 A pull request selects only when a map was restored and the history is ready: the merge base with
 the base branch resolves, and every restored map's capture commit is on the base branch. Otherwise
@@ -138,13 +160,15 @@ has the threat model.
 
 | Input | Default | Meaning |
 |---|---|---|
-| `tasks` | `test` | The Gradle tasks to run, separated by spaces. |
-| `gradle-args` | | More arguments for Gradle, separated by spaces, without quoting. Naming yoriwake's `select`, `observe`, `complement`, `fullRun` or `base` here makes the run record every test: the action sets those. |
+| `build-tool` | `auto` | `gradle`, `maven` or `auto`: Gradle when the working directory holds `gradlew`, else Maven when it holds `pom.xml`, else Gradle. Any other value fails the job. |
+| `tasks` | `test` | The Gradle tasks, or the Maven goals and phases, to run, separated by spaces. |
+| `gradle-args` | | More arguments for Gradle, separated by spaces, without quoting; ignored on Maven, with a warning. Naming yoriwake's `select`, `observe`, `complement`, `fullRun`, `base` or `trustedMaps` here makes the run record every test: the action sets those. |
+| `maven-args` | | More arguments for Maven, such as `--batch-mode`, as `gradle-args` is for Gradle; ignored on Gradle, with a warning. |
 | `observe` | `false` | On pull requests, run every test and report what selection would have left out, instead of selecting. Each task's `observation.json` is uploaded as an artifact named after the commit and job. |
 | `isolated-capture` | `false` | Record the map with a fresh test JVM per test class on the runs that save it. Slower to record, narrower to select. |
 | `key` | | Added to the cache key. Required in a matrix (`strategy.job-total` above 1): without it a matrix job records every test and saves no map, since its legs would share one map. |
-| `working-directory` | `.` | The directory holding `gradlew`. |
-| `map-dir` | `<working-directory>/.gradle/yoriwake` | The map directory to cache. Set it when the build uses `--project-cache-dir`. |
+| `working-directory` | `.` | The directory holding `gradlew`, or `pom.xml` and `mvnw` for Maven. |
+| `map-dir` | `<working-directory>/.gradle/yoriwake`; on Maven `<reactor root>/.yoriwake/yoriwake`, the reactor root being the nearest directory at or above the working directory that holds `.mvn`, else the working directory | The map directory to cache. Set it when the build uses `--project-cache-dir`, or `-f` names a POM elsewhere. |
 | `default-branch` | the repository's | The branch whose pushes record and save the map, and whose uploaded digests pull requests trust. |
 | `retention-days` | `90` | How many days the uploaded digests stay readable. A pull request restoring an entry whose digests expired records every test. The repository's retention limit caps it. |
 | `github-token` | `github.token` | Reads the uploaded digests on pull requests. Needs `actions: read`. |
@@ -158,35 +182,37 @@ leaves out, no map digest covers it, so it comes only from the run that wrote it
 
 | Output | Meaning |
 |---|---|
-| `run-kind` | `select`, `observe` or `record`: what the action asked Gradle for. |
+| `run-kind` | `select`, `observe` or `record`: what the action asked the build for. |
 | `flags` | The yoriwake flags it passed. |
 | `map-restored` | `true` when a map was restored from the cache. |
 | `history-ready` | On a pull request with a restored map, `true` when selection has its base; otherwise empty. |
 
 ## The job summary
 
-Per test task: the map's format version, what kind of run it was (recorded, narrowed, ran
-everything, or observed), what forced a full run or declined selection, and how many tests ran and
-were skipped. Observing runs add the observation's counts: failures, how many of them selection
-would have kept, would-be misses, and the tests and recorded test time selection would have
-skipped. It shows counts only, never percentages or speedups, and it reads only the files this run
-wrote: a task with none reads "did not run".
+Per test task (on Maven, per Surefire or Failsafe execution): the map's format version, what kind
+of run it was (recorded, narrowed, ran everything, or observed), what forced a full run or declined
+selection, and how many tests ran and were skipped. Observing runs add the observation's counts:
+failures, how many of them selection would have kept, would-be misses, and the tests and recorded
+test time selection would have skipped. It shows counts only, never percentages or speedups, and it
+reads only the files this run wrote: a task with none reads "did not run".
 
 ## When it runs everything
 
-The action never fails a job for a step of its own; only Gradle does, as without it. Each of these
+The action never fails a job for a step of its own, besides an unknown `build-tool` value; only
+the build does, as without it. Each of these
 leaves a run that records every test, and prints a warning that the job summary repeats:
 
 | Warning | Cause |
 |---|---|
-| no Python 3.8 or later on this runner | The runner has no `python3` or `python` of that version. Nothing but Gradle runs. |
-| no map was restored (a cache miss, or the restore failed) | The first run of a job, a new `key`, a new map format, an evicted entry, or a cache-service failure. Any directory left at `map-dir` is deleted before Gradle. The next push to the default branch saves a map. |
+| no Python 3.8 or later on this runner | The runner has no `python3` or `python` of that version. Nothing but the build runs. |
+| no map was restored (a cache miss, or the restore failed) | The first run of a job, a new `key`, a new map format, an evicted entry, or a cache-service failure. Any directory left at `map-dir` is deleted before the build. The next push to the default branch saves a map. |
 | the history is not ready | No merge base with `origin/<base>`, even after deepening to the full history, or a restored map was captured at a commit that is not on the base branch (the base was rebased or force-pushed). Deepening goes 50 commits, then 500, then the whole history; `fetch-depth: 0` on checkout skips it. |
 | the pull request's base branch could not be read from the event | The event payload has no base branch, or not one git accepts. |
 | the event payload could not be read | The runner's event file is missing or not JSON. |
 | this job is one of N in a matrix and the `key` input is empty | Set `key` to something that tells the legs apart, such as `${{ matrix.java }}`. |
-| the inputs name `<flag>`; the action owns those flags | `tasks` or `gradle-args` sets one of yoriwake's run flags. |
-| left out of the Gradle command: `<flag>` | The same, as Gradle is started: those arguments are removed. |
+| the inputs name `<flag>`; the action owns those flags | `tasks`, `gradle-args` or `maven-args` sets one of yoriwake's run flags. |
+| left out of the build command: `<flag>` | The same, as the build is started: those arguments are removed. |
+| the build's configuration names `<flag>` (`<source>`) | On Maven, `MAVEN_ARGS` or the nearest `.mvn/maven.config` sets one of yoriwake's run flags. |
 | the flags could not be chosen | The step choosing them failed. |
 | the event `<name>` neither selects nor saves a map | The workflow runs on an event other than `push`, `schedule` or `pull_request`. |
 | a push to `<ref>`: ... is not the default branch | A push to another branch. Set `default-branch` if the repository's default is not the branch that should save. |
@@ -208,7 +234,8 @@ Each of these leaves the trusted-map list empty, so the pull request records eve
 
 The plugin can still run everything on a run the action asked to select, for its own reasons (no
 usable map, a change it cannot see through, a requested full run); the summary's "Forced or
-declined" column names them, and `./gradlew yoriwakeExplainTest` explains them. One of them is a
+declined" column names them, and `./gradlew yoriwakeExplainTest` (on Maven,
+`mvn test-compile yoriwake:explain`) explains them. One of them is a
 test JDK other than the one the map was recorded on, as after a runner image update: pull requests
 run every test until the next push to the default branch records on the new JDK.
 
@@ -219,7 +246,8 @@ run every test until the next push to the default branch records on the new JDK.
 - It never saves the map from a pull request, or from an event that can run pull request code with
   the default branch's permissions.
 - It never decides which tests run.
-- It never fails the job for a step of its own.
+- It never fails the job for a step of its own, besides an unknown `build-tool` value: running the
+  other tool would hide the typo.
 
 ## Its own tests
 
@@ -233,6 +261,11 @@ planted under `main`'s key, and records every test when its token lacks `actions
 permission warning on a private repository). A pull request before `main` has an entry warns and
 proves nothing. These jobs, and a dispatched run without `plugin-ref`, apply the plugin release
 `fixture/settings.gradle.kts` names.
+
+The fixture also builds with Maven (`fixture/pom.xml`, the same sources and tests). A pull request
+runs the action on Maven under the real event on Linux, and a dispatched run's `events-maven` job
+records and saves on a push, checks the saved entry, and narrows a pull request, on the plugin
+release the pom names or the one `plugin-ref` builds.
 
 Maintainer's one-time check, which no workflow can open for itself: a pull request from a fork.
 Its run gets a fork's read-only token and runs the same jobs; they should end as on a pull request

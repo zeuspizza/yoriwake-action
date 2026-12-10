@@ -11,6 +11,9 @@
     python3 .github/selftest.py check --outcome failure --kind select --ran selected ...
     python3 .github/selftest.py check ... --warning "actions: read"
 
+The fixture builds with Gradle, or with Maven when SELFTEST_TOOL is `maven`: the same sources and
+tests, read from that tool's test results and map directory.
+
 `payload` writes an event payload for the action to read through YORIWAKE_EVENT_PATH, so one
 dispatched job can play every event. `reset` puts the fixture back between two runs of the action
 in one job: the source unchanged, and no test results or map, so what the next run reads comes
@@ -36,8 +39,14 @@ import sys
 import xml.etree.ElementTree as ET
 
 FIXTURE = "fixture"
-RESULTS = f"{FIXTURE}/build/test-results/test/*.xml"
-MAPS = f"{FIXTURE}/.gradle/yoriwake"
+TOOL_RESULTS = {
+    "gradle": f"{FIXTURE}/build/test-results/test",
+    "maven": f"{FIXTURE}/target/surefire-reports",
+}
+TOOL_MAPS = {"gradle": f"{FIXTURE}/.gradle/yoriwake", "maven": f"{FIXTURE}/.yoriwake/yoriwake"}
+TOOL = os.environ.get("SELFTEST_TOOL") or "gradle"
+RESULTS = f"{TOOL_RESULTS[TOOL]}/*.xml"
+MAPS = TOOL_MAPS[TOOL]
 
 # Alpha.twice doubles, so tripling breaks exactly the two tests that assert on it.
 ALPHA = f"{FIXTURE}/src/main/java/dev/demo/Alpha.java"
@@ -70,7 +79,7 @@ def payload(event, base, path, labels):
 
 def reset():
     subprocess.run(["git", "checkout", "--", f"{FIXTURE}/src"], check=True)
-    for path in (f"{FIXTURE}/build/test-results", MAPS):
+    for path in (f"{FIXTURE}/build/test-results", TOOL_RESULTS["maven"], *TOOL_MAPS.values()):
         shutil.rmtree(path, ignore_errors=True)
 
 

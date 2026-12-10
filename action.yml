@@ -1,21 +1,32 @@
 name: yoriwake
 description: >-
-  Runs only the Gradle tests a change can reach, with yoriwake: caches the coverage map and picks
-  the flags per event.
+  Runs only the Gradle or Maven tests a change can reach, with yoriwake: caches the coverage map
+  and picks the flags per event.
 author: zeuspizza
 branding:
   icon: filter
   color: green
 
 inputs:
+  build-tool:
+    description: >-
+      `gradle`, `maven` or `auto`: Gradle when the working directory holds `gradlew`, else Maven
+      when it holds `pom.xml`, else Gradle. Any other value fails the job.
+    default: auto
   tasks:
-    description: The Gradle tasks to run, separated by spaces.
+    description: The Gradle tasks, or the Maven goals and phases, to run, separated by spaces.
     default: test
   gradle-args:
     description: >-
-      More arguments for Gradle, separated by spaces (no quoting). The action sets yoriwake's
-      select, observe, complement, fullRun and base properties itself: naming one here makes the
-      run record every test.
+      More arguments for Gradle, separated by spaces (no quoting); ignored on Maven. The action
+      sets yoriwake's select, observe, complement, fullRun, base and trustedMaps properties itself:
+      naming one here makes the run record every test.
+    default: ''
+  maven-args:
+    description: >-
+      More arguments for Maven, separated by spaces (no quoting), such as `--batch-mode`; ignored
+      on Gradle. Naming a property the action sets makes the run record every test, as in
+      `gradle-args`.
     default: ''
   observe:
     description: >-
@@ -33,10 +44,13 @@ inputs:
       matrix job records every test.
     default: ''
   working-directory:
-    description: The directory holding `gradlew`.
+    description: The directory holding `gradlew`, or `pom.xml` and `mvnw` for Maven.
     default: '.'
   map-dir:
-    description: The map directory to cache. Defaults to `<working-directory>/.gradle/yoriwake`.
+    description: >-
+      The map directory to cache. Defaults to `<working-directory>/.gradle/yoriwake` on Gradle,
+      and on Maven to `.yoriwake/yoriwake` in the nearest directory at or above the working
+      directory that holds `.mvn`, else in the working directory.
     default: ''
   default-branch:
     description: >-
@@ -55,11 +69,11 @@ inputs:
 
 outputs:
   run-kind:
-    description: '`select`, `observe` or `record`: what the action asked Gradle for.'
-    value: ${{ steps.flags.outputs.kind || 'record' }}
+    description: '`select`, `observe` or `record`: what the action asked the build for.'
+    value: ${{ steps.build.outputs.kind || steps.flags.outputs.kind || 'record' }}
   flags:
-    description: The yoriwake flags the action passed to Gradle.
-    value: ${{ steps.flags.outputs.flags }}
+    description: The yoriwake flags the action passed to the build.
+    value: ${{ steps.build.outputs.flags || steps.flags.outputs.flags }}
   map-restored:
     description: '`true` when a map was restored from the cache.'
     value: ${{ steps.restore.outcome == 'success' && steps.restore.outputs.cache-matched-key != '' }}
@@ -72,14 +86,41 @@ outputs:
 runs:
   using: composite
   steps:
-    # Every step of the action's own continues on error, and the flag step adds a selection flag
-    # only when each step before it reported success with the exact value `true`. So any failure
-    # here leaves a run that records every test, and only Gradle can fail the job.
+    # A `build-tool` value it does not know fails the job: running the other tool would hide the
+    # typo. Plain bash, so a runner without Python still builds with the right tool.
+    - id: tool
+      shell: bash
+      env:
+        INPUT_BUILD_TOOL: ${{ inputs.build-tool }}
+        INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
+      run: |
+        case "$INPUT_BUILD_TOOL" in
+          gradle | maven) tool="$INPUT_BUILD_TOOL" ;;
+          auto)
+            if [ -e "$INPUT_WORKING_DIRECTORY/gradlew" ]; then
+              tool=gradle
+            elif [ -e "$INPUT_WORKING_DIRECTORY/pom.xml" ]; then
+              tool=maven
+            else
+              tool=gradle
+            fi
+            ;;
+          *)
+            echo "::error title=yoriwake::the build-tool input is '$INPUT_BUILD_TOOL'; it takes auto, gradle or maven"
+            exit 1
+            ;;
+        esac
+        echo "tool=$tool" >> "$GITHUB_OUTPUT"
+
+    # Every later step of the action's own continues on error, and the flag step adds a selection
+    # flag only when each step before it reported success with the exact value `true`. So any
+    # failure here leaves a run that records every test, and only the build can fail the job.
     - id: setup
       continue-on-error: true
       shell: bash
       env:
         MAP_FORMAT: '7'
+        TOOL: ${{ steps.tool.outputs.tool }}
         INPUT_KEY: ${{ inputs.key }}
         INPUT_MAP_DIR: ${{ inputs.map-dir }}
         INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
@@ -112,7 +153,16 @@ runs:
         fi
         echo "python=$python" >> "$GITHUB_OUTPUT"
 
-        map_dir="${INPUT_MAP_DIR:-${INPUT_WORKING_DIRECTORY%/}/.gradle/yoriwake}"
+        # Gradle's maps sit under the project's .gradle; Maven's under the reactor root, the nearest
+        # directory at or above the working directory that holds .mvn.
+        root="${INPUT_WORKING_DIRECTORY%/}"
+        maps=.gradle/yoriwake
+        if [ "$TOOL" = maven ]; then
+          maps=.yoriwake/yoriwake
+          while [ ! -d "$root/.mvn" ] && [ "$root" != . ] && [ "$root" != / ]; do root=$(dirname "$root"); done
+          if [ ! -d "$root/.mvn" ]; then root="${INPUT_WORKING_DIRECTORY%/}"; fi
+        fi
+        map_dir="${INPUT_MAP_DIR:-$root/$maps}"
         map_dir="${map_dir#./}"
         echo "map-dir=$map_dir" >> "$GITHUB_OUTPUT"
 
@@ -200,17 +250,22 @@ runs:
         YORIWAKE_KEY: ${{ inputs.key }}
         YORIWAKE_TASKS: ${{ inputs.tasks }}
         YORIWAKE_GRADLE_ARGS: ${{ inputs.gradle-args }}
+        YORIWAKE_MAVEN_ARGS: ${{ inputs.maven-args }}
+        YORIWAKE_TOOL: ${{ steps.tool.outputs.tool }}
         YORIWAKE_TRUSTED_LIST: ${{ steps.setup.outputs.trusted-list }}
         YORIWAKE_TRUSTED_OUTCOME: ${{ steps.trusted.outcome }}
       run: '"$PYTHON" "$GITHUB_ACTION_PATH/scripts/yoriwake_action.py" flags'
 
-    - id: gradle
+    - id: build
       shell: bash
       working-directory: ${{ inputs.working-directory }}
       env:
         STATE: ${{ steps.setup.outputs.state }}
+        TOOL: ${{ steps.tool.outputs.tool }}
         TASKS: ${{ inputs.tasks }}
         GRADLE_ARGS: ${{ inputs.gradle-args }}
+        # Not MAVEN_ARGS, which Maven itself reads.
+        INPUT_MAVEN_ARGS: ${{ inputs.maven-args }}
         FLAGS_OUTCOME: ${{ steps.flags.outcome }}
         FLAGS: ${{ steps.flags.outputs.flags }}
       run: |
@@ -218,38 +273,96 @@ runs:
           if [ -n "$STATE" ]; then echo "$1" >> "$STATE/warnings"; fi
           echo "::warning title=yoriwake::$1"
         }
-        # Stated on the command line, which outranks gradle.properties and the environment.
-        OFF="-Pyoriwake.select=false -Pyoriwake.observe=false"
-        set -f
-        args=()
-        dropped=""
-        for arg in $TASKS $GRADLE_ARGS; do
-          # The same flags as OWNED_FLAG in scripts/yoriwake_action.py, here so they are dropped
-          # even without Python; change both together.
-          case "$arg" in
+        # The same flags as OWNED_FLAG in scripts/yoriwake_action.py, here so they are dropped
+        # even without Python; change both together.
+        owned() {
+          case "$1" in
             *yoriwake.select | *yoriwake.select=* | *yoriwake.observe | *yoriwake.observe=* \
             | *yoriwake.complement | *yoriwake.complement=* | *yoriwake.fullRun | *yoriwake.fullRun=* \
             | *yoriwake.base | *yoriwake.base=* | *yoriwake.trustedMaps | *yoriwake.trustedMaps=*)
-              dropped="$dropped $arg"
-              last=$(( ${#args[@]} - 1 ))
-              if [ "$last" -ge 0 ] && { [ "${args[$last]}" = "-P" ] || [ "${args[$last]}" = "--project-prop" ]; }; then
-                unset "args[$last]"
-                args=("${args[@]}")
-              fi
-              ;;
-            *) args+=("$arg") ;;
+              return 0 ;;
           esac
+          return 1
+        }
+        set -f
+        if [ "$TOOL" = maven ]; then
+          if [ -f mvnw ]; then command=./mvnw; else command=mvn; fi
+          tool_name=maven; prefix=-D; extra=$INPUT_MAVEN_ARGS; ignored=gradle-args; ignored_value=$GRADLE_ARGS
+        else
+          command=./gradlew
+          tool_name=gradle; prefix=-P; extra=$GRADLE_ARGS; ignored=maven-args; ignored_value=$INPUT_MAVEN_ARGS
+        fi
+        if [ -n "${ignored_value// /}" ]; then
+          warn "the $ignored input is ignored on $tool_name"
+        fi
+        # Stated on the command line, which outranks gradle.properties and the environment.
+        OFF="${prefix}yoriwake.select=false ${prefix}yoriwake.observe=false"
+        args=()
+        dropped=""
+        for arg in $TASKS $extra; do
+          if owned "$arg"; then
+            dropped="$dropped $arg"
+            last=$(( ${#args[@]} - 1 ))
+            if [ "$last" -ge 0 ]; then
+              case "${args[$last]}" in
+                -P | --project-prop | -D | --define)
+                  unset "args[$last]"
+                  args=("${args[@]}")
+                  ;;
+              esac
+            fi
+          else
+            args+=("$arg")
+          fi
         done
+        # Maven also takes user properties from MAVEN_ARGS and the nearest .mvn/maven.config, and
+        # which of them beats the command line depends on the Maven version: a flag there could
+        # make a run select that the action did not choose to.
+        configured=""
+        if [ "$TOOL" = maven ]; then
+          # Also taken out of MAVEN_ARGS, so whichever source wins, none names a mode the action
+          # did not choose.
+          kept=()
+          for word in ${MAVEN_ARGS:-}; do
+            if owned "$word"; then
+              configured="$configured $word (MAVEN_ARGS)"
+              last=$(( ${#kept[@]} - 1 ))
+              if [ "$last" -ge 0 ] && { [ "${kept[$last]}" = -D ] || [ "${kept[$last]}" = --define ]; }; then
+                unset "kept[$last]"
+                kept=("${kept[@]}")
+              fi
+            else
+              kept+=("$word")
+            fi
+          done
+          if [ -n "$configured" ]; then export MAVEN_ARGS="${kept[*]}"; fi
+          dir=$(pwd -P)
+          while [ ! -d "$dir/.mvn" ] && [ "$dir" != "$(dirname "$dir")" ]; do dir=$(dirname "$dir"); done
+          if [ -f "$dir/.mvn/maven.config" ]; then
+            config=$(cat "$dir/.mvn/maven.config")
+            for word in $config; do
+              if owned "$word"; then configured="$configured $word ($dir/.mvn/maven.config)"; fi
+            done
+          fi
+        fi
+        overridden=true
         if [ -n "$dropped" ]; then
-          warn "left out of the Gradle command:$dropped. The action sets those flags itself; this run records every test"
-          FLAGS="$OFF"
+          warn "left out of the build command:$dropped. The action sets those flags itself; this run records every test"
+        elif [ -n "$configured" ]; then
+          warn "the build's configuration names$configured. The action sets those flags itself; this run records every test"
         elif [ "$FLAGS_OUTCOME" != "success" ]; then
           warn "the flags could not be chosen, so this run records every test"
-          FLAGS="$OFF"
+        else
+          overridden=false
         fi
-        echo "./gradlew ${args[*]} $FLAGS"
+        if [ "$overridden" = true ]; then
+          FLAGS="$OFF"
+          # The outputs and the summary report what the build was asked for.
+          { echo "kind=record"; echo "flags=$OFF"; } >> "$GITHUB_OUTPUT"
+        fi
+        echo "$command ${args[*]} $FLAGS"
         # shellcheck disable=SC2086 # the flags are words to split; globbing is off
-        ./gradlew "${args[@]}" $FLAGS
+        "$command" "${args[@]}" $FLAGS
 
     - id: summary
       if: ${{ !cancelled() && steps.setup.outputs.python != '' }}
@@ -260,8 +373,8 @@ runs:
         YORIWAKE_STATE: ${{ steps.setup.outputs.state }}
         YORIWAKE_MAP_DIR: ${{ steps.setup.outputs.map-dir }}
         YORIWAKE_STARTED: ${{ steps.setup.outputs.started }}
-        YORIWAKE_KIND: ${{ steps.flags.outcome == 'success' && steps.flags.outputs.kind || '' }}
-        YORIWAKE_FLAGS: ${{ steps.flags.outcome == 'success' && steps.flags.outputs.flags || '' }}
+        YORIWAKE_KIND: ${{ steps.build.outputs.kind || (steps.flags.outcome == 'success' && steps.flags.outputs.kind || '') }}
+        YORIWAKE_FLAGS: ${{ steps.build.outputs.flags || (steps.flags.outcome == 'success' && steps.flags.outputs.flags || '') }}
       run: '"$PYTHON" "$GITHUB_ACTION_PATH/scripts/yoriwake_action.py" summary'
 
     - if: ${{ !cancelled() && steps.summary.outputs.observations == 'true' }}
