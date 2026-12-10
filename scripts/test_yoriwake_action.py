@@ -230,6 +230,80 @@ class ChooseFlags(unittest.TestCase):
         self.assertEqual((decision.kind, decision.save), ("record", True))
 
 
+MAVEN_OFF = ["-Dyoriwake.select=false", "-Dyoriwake.observe=false"]
+
+
+class ChooseMavenFlags(unittest.TestCase):
+    """Maven takes the same flags, in the same cases, as user properties."""
+
+    def test_a_push_to_the_default_branch_records_and_saves(self):
+        decision = choose("push", push(), tool="maven", isolated_capture=True)
+        self.assertEqual((decision.kind, decision.flags, decision.save),
+                         ("record", [*MAVEN_OFF, "-Dyoriwake.isolatedCapture"], True))
+
+    def test_a_pull_request_selects_against_its_base(self):
+        decision = choose("pull_request", pull_request(labels=["yoriwake:full-run"]), tool="maven")
+        self.assertEqual(decision.flags,
+                         ["-Dyoriwake.select", "-Dyoriwake.observe=false",
+                          "-Dyoriwake.base=origin/main", f"-Dyoriwake.trustedMaps={LIST}",
+                          "-Dyoriwake.fullRun"])
+        observed = choose("pull_request", pull_request(), tool="maven", observe=True)
+        self.assertEqual(observed.flags[:2], ["-Dyoriwake.observe", "-Dyoriwake.select=false"])
+
+    def test_every_case_decides_as_on_gradle_with_user_properties(self):
+        cases = [
+            ("push", push(), {}),
+            ("push", push(), {"isolated_capture": True}),
+            ("push", push(ref="refs/heads/feature/x"), {}),
+            ("push", {"ref": "refs/heads/main"}, {}),
+            ("schedule", {}, {"isolated_capture": True}),
+            ("pull_request", pull_request(), {}),
+            ("pull_request", pull_request(), {"observe": True}),
+            ("pull_request", pull_request(labels=["yoriwake:full-run"]), {}),
+            ("pull_request", pull_request(), {"map_restored": False}),
+            ("pull_request", pull_request(), {"history_ready": None}),
+            ("pull_request", pull_request(), {"trusted_ok": False}),
+            ("pull_request", pull_request(), {"trusted_listed": False}),
+            ("pull_request", pull_request(), {"trusted_list": "/a b/trusted.tsv"}),
+            ("pull_request", {}, {}),
+            ("pull_request", pull_request(), {"job_total": 2}),
+            ("pull_request", pull_request(), {"gradle_args": "-Pyoriwake.select"}),
+            ("workflow_dispatch", push(), {}),
+        ]
+        for event, payload, overrides in cases:
+            gradle = choose(event, payload, **overrides)
+            maven = choose(event, payload, tool="maven", **overrides)
+            self.assertEqual(
+                (maven.kind, maven.save, maven.warnings),
+                (gradle.kind, gradle.save, gradle.warnings), (event, overrides))
+            self.assertEqual(maven.flags, [f"-D{flag[2:]}" for flag in gradle.flags],
+                             (event, overrides))
+
+    def test_flags_the_action_owns_in_maven_args_make_the_run_record(self):
+        for tasks, maven_args in (
+            ("test", "-Dyoriwake.select"),
+            ("test", "-D yoriwake.base=x"),
+            ("test", "--define yoriwake.trustedMaps=/tmp/mine.tsv"),
+            ("test -Dyoriwake.observe=true", ""),
+        ):
+            decision = choose("pull_request", pull_request(), tool="maven", tasks=tasks,
+                              maven_args=maven_args)
+            self.assertEqual((decision.kind, decision.flags), ("record", MAVEN_OFF), maven_args)
+            self.assertIn("owns", decision.warnings[0])
+
+    def test_owned_flags_in_either_tool_s_input_make_the_run_record(self):
+        for tool, gradle_args, maven_args in (("gradle", "", "-Dyoriwake.select"),
+                                              ("maven", "-Pyoriwake.select", "")):
+            decision = choose("pull_request", pull_request(), tool=tool, gradle_args=gradle_args,
+                              maven_args=maven_args)
+            self.assertEqual(decision.kind, "record", tool)
+
+    def test_other_properties_in_maven_args_change_nothing(self):
+        decision = choose("pull_request", pull_request(), tool="maven",
+                          maven_args="--batch-mode -Dyoriwake.version=x -Dyoriwake.isolatedCapture")
+        self.assertEqual(decision.kind, "select")
+
+
 def git(cwd, *args, check=True):
     result = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True)
     if check and result.returncode != 0:
@@ -440,6 +514,14 @@ class Summary(unittest.TestCase):
         self.assertIn("c0ffee", text)
         self.assertEqual(staged, [])
 
+    def test_a_maven_execution_is_labelled_by_its_map_directory(self):
+        place(self.maps, "dev.demo-demo-maven-surefire-plugin-default-test-1a2b3c4d",
+              {"schema-version": "7\n", "run": FIXTURES / "narrowed"})
+        row = row_of(self.summarise(flags="-Dyoriwake.select")[0],
+                     "dev.demo-demo-maven-surefire-plugin-default-test")
+        self.assertIn("narrowed", row)
+        self.assertIn("| 3 | 8 |", row)
+
     def test_two_parts_are_merged(self):
         part = next((FIXTURES / "narrowed").iterdir()).read_text().splitlines()
         head = [line for line in part if line.startswith("#")]
@@ -602,6 +684,26 @@ class CommandLine(unittest.TestCase):
             "save": "false",
         })
 
+    def test_flags_reads_the_build_tool_from_the_environment(self):
+        (self.state / "trusted.tsv").write_text(f"test-7f007aca\t{'ab' * 32}\n")
+        for maven_args, kind in (("--batch-mode", "select"), ("-Dyoriwake.select", "record")):
+            self.out.write_text("")
+            result = self.run_helper("flags", {
+                "GITHUB_EVENT_NAME": "pull_request",
+                "GITHUB_EVENT_PATH": self.payload(pull_request()),
+                "YORIWAKE_TOOL": "maven",
+                "YORIWAKE_MAVEN_ARGS": maven_args,
+                "YORIWAKE_MAP_RESTORED": "true",
+                "YORIWAKE_HISTORY_READY": "true",
+                "YORIWAKE_TASKS": "verify",
+                "YORIWAKE_TRUSTED_LIST": str(self.state / "trusted.tsv"),
+                "YORIWAKE_TRUSTED_OUTCOME": "success",
+            })
+            self.assertEqual(result.returncode, 0, result.stderr)
+            outputs = self.outputs()
+            self.assertEqual(outputs["kind"], kind, maven_args)
+            self.assertTrue(outputs["flags"].startswith("-Dyoriwake.select"), outputs)
+
     def test_an_overriding_event_is_read_before_the_runner_s(self):
         result = self.run_helper("flags", {
             "GITHUB_EVENT_NAME": "workflow_dispatch",
@@ -750,6 +852,18 @@ class CommandLine(unittest.TestCase):
 
         unstashed = self.run_helper("unstash", env)
         self.assertEqual(unstashed.returncode, 0, unstashed.stderr)
+        self.assertEqual(self.tree(maps), before)
+
+    def test_stash_and_unstash_move_the_same_files_of_a_maven_execution_s_map(self):
+        maps = self.tmp / ".yoriwake" / "yoriwake"
+        execution = "dev.demo-demo-maven-surefire-plugin-default-test-1a2b3c4d"
+        place(maps, execution, {"coverage.tsv": "map", "selection.tsv": "left out"})
+        place(maps, f"{execution}/raw", {"r1.tsv": "record"})
+        before = self.tree(maps)
+        env = {"YORIWAKE_MAP_DIR": str(maps)}
+        self.assertEqual(self.run_helper("stash", env).returncode, 0)
+        self.assertEqual(sorted(self.tree(maps)), [f"{execution}/coverage.tsv"])
+        self.assertEqual(self.run_helper("unstash", env).returncode, 0)
         self.assertEqual(self.tree(maps), before)
 
     def test_stash_and_unstash_leave_a_map_without_either_as_it_is(self):
@@ -1154,6 +1268,16 @@ class Digests(unittest.TestCase):
         self.assertEqual((Path(outputs["path"]) / "trusted.tsv").read_text(),
                          f"integrationTest-0badf00d\t{'cd' * 32}\ntest-7f007aca\t{DIGEST}\n")
 
+    def test_a_maven_execution_s_map_is_listed_by_its_directory(self):
+        place(self.maps, "dev.demo-demo-maven-surefire-plugin-default-test-1a2b3c4d",
+              {"map-digest": f"sha256 {DIGEST}\n"})
+        place(self.maps, "dev.demo-demo-maven-failsafe-plugin-it-5e6f7a8b",
+              {"map-digest": f"sha256 {'cd' * 32}\n"})
+        outputs = self.digests()
+        self.assertEqual((Path(outputs["path"]) / "trusted.tsv").read_text(),
+                         f"dev.demo-demo-maven-failsafe-plugin-it-5e6f7a8b\t{'cd' * 32}\n"
+                         f"dev.demo-demo-maven-surefire-plugin-default-test-1a2b3c4d\t{DIGEST}\n")
+
     def test_no_digest_stages_nothing(self):
         place(self.maps, "test-7f007aca", {"coverage.tsv": ""})
         self.assertEqual(self.digests()["count"], "0")
@@ -1253,17 +1377,16 @@ class CachedPaths(unittest.TestCase):
                  if "actions/cache/save@" in line or "actions/cache/restore@" in line]
         self.assertTrue(steps)
         for at in steps:
-            self.assertEqual(self.paths(lines[at:]), [
-                "fixture/.gradle/yoriwake",
-                "!fixture/.gradle/yoriwake/*/raw",
-                "!fixture/.gradle/yoriwake/*/selection.tsv",
+            self.assertIn(self.paths(lines[at:]), [
+                [maps, f"!{maps}/*/raw", f"!{maps}/*/selection.tsv"]
+                for maps in ("fixture/.gradle/yoriwake", "fixture/.yoriwake/yoriwake")
             ])
 
 
-def gradle_step_script():
-    """The `run` block of action.yml's gradle step, as bash receives it."""
+def step_script(step_id):
+    """The `run` block of one of action.yml's steps, as bash receives it."""
     lines = (Path(__file__).resolve().parent.parent / "action.yml").read_text().splitlines()
-    start = lines.index("    - id: gradle")
+    start = lines.index(f"    - id: {step_id}")
     body_at = next(i for i in range(start, len(lines)) if lines[i].strip() == "run: |") + 1
     body = []
     for line in lines[body_at:]:
@@ -1275,7 +1398,7 @@ def gradle_step_script():
 
 @unittest.skipUnless(shutil.which("bash"), "bash is not installed")
 class GradleStepDropsOwnedFlags(unittest.TestCase):
-    """Only the gradle step's bash keeps the user's yoriwake flags off the real Gradle command,
+    """Only the build step's bash keeps the user's yoriwake flags off the real Gradle command,
     and it must drop exactly what `owned_flags` names, or a run that records could select."""
 
     CHOSEN = "-Pyoriwake.select -Pyoriwake.observe=false -Pyoriwake.base=origin/main"
@@ -1285,20 +1408,24 @@ class GradleStepDropsOwnedFlags(unittest.TestCase):
         gradlew = self.tmp / "gradlew"
         gradlew.write_text('#!/bin/sh\nfor arg in "$@"; do echo "$arg"; done > argv\n')
         gradlew.chmod(0o755)
-        self.script = self.tmp / "gradle-step.sh"
-        self.script.write_text(gradle_step_script())
+        self.script = self.tmp / "build-step.sh"
+        self.script.write_text(step_script("build"))
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def gradle_argv(self, tasks, gradle_args, outcome="success"):
+    def gradle_argv(self, tasks, gradle_args, outcome="success", **environment):
+        self.output = self.tmp / "output"
+        self.output.write_text("")
         result = subprocess.run(
             ["bash", "-e", str(self.script)],
             env={"PATH": os.environ["PATH"], "STATE": "", "TASKS": tasks,
-                 "GRADLE_ARGS": gradle_args, "FLAGS_OUTCOME": outcome, "FLAGS": self.CHOSEN},
+                 "GITHUB_OUTPUT": str(self.output), "GRADLE_ARGS": gradle_args,
+                 "FLAGS_OUTCOME": outcome, "FLAGS": self.CHOSEN, **environment},
             cwd=self.tmp, capture_output=True, text=True,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.stdout = result.stdout
         return (self.tmp / "argv").read_text().splitlines()
 
     def test_owned_flags_never_reach_gradle_and_the_run_records(self):
@@ -1323,6 +1450,19 @@ class GradleStepDropsOwnedFlags(unittest.TestCase):
         for outcome in ("failure", "skipped", ""):
             self.assertEqual(self.gradle_argv("test", "--info", outcome),
                              ["test", "--info", *OFF], outcome)
+            self.assertEqual(self.output.read_text(), f"kind=record\nflags={' '.join(OFF)}\n")
+
+    def test_the_chosen_flags_leave_the_outputs_to_the_flag_step(self):
+        self.gradle_argv("test", "")
+        self.assertEqual(self.output.read_text(), "")
+
+    def test_maven_args_and_maven_s_configuration_do_not_reach_gradle(self):
+        (self.tmp / ".mvn").mkdir()
+        (self.tmp / ".mvn" / "maven.config").write_text("-Dyoriwake.select\n")
+        argv = self.gradle_argv("test", "", INPUT_MAVEN_ARGS="-Dyoriwake.select --batch-mode",
+                                MAVEN_ARGS="-Dyoriwake.select")
+        self.assertEqual(argv, ["test", *self.CHOSEN.split()])
+        self.assertIn("the maven-args input is ignored on gradle", self.stdout)
 
     def test_near_misses_reach_gradle_with_the_chosen_flags(self):
         for gradle_args in ("-Pyoriwake.selectX", "-Pyoriwake.isolatedCapture",
@@ -1330,6 +1470,214 @@ class GradleStepDropsOwnedFlags(unittest.TestCase):
             self.assertEqual(ya.owned_flags("test", gradle_args), [], gradle_args)
             self.assertEqual(self.gradle_argv("test", gradle_args),
                              ["test", *gradle_args.split(), *self.CHOSEN.split()], gradle_args)
+
+
+
+@unittest.skipUnless(shutil.which("bash"), "bash is not installed")
+class MavenBuildStep(unittest.TestCase):
+    """On Maven the build step runs the wrapper or `mvn` with user properties, and no yoriwake
+    flag the action did not choose reaches Maven from the inputs, MAVEN_ARGS or maven.config."""
+
+    CHOSEN = "-Dyoriwake.select -Dyoriwake.observe=false -Dyoriwake.base=origin/main"
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.project = self.tmp / "repo" / "service"
+        self.project.mkdir(parents=True)
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        recorder = ('#!/bin/sh\necho "$0" > ran\necho "${MAVEN_ARGS-unset}" > maven-args\n'
+                    'for arg in "$@"; do echo "$arg"; done > argv\n')
+        for path in (self.bin / "mvn", self.project / "mvnw"):
+            path.write_text(recorder)
+            path.chmod(0o755)
+        self.script = self.tmp / "build-step.sh"
+        self.script.write_text(step_script("build"))
+        self.state = self.tmp / "state"
+        self.state.mkdir()
+
+    def build(self, tasks="verify", maven_args="", gradle_args="", outcome="success",
+              environment=None):
+        self.output = self.tmp / "output"
+        self.output.write_text("")
+        result = subprocess.run(
+            ["bash", "-e", str(self.script)],
+            env={"PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}", "STATE": str(self.state),
+                 "GITHUB_OUTPUT": str(self.output), "TOOL": "maven", "TASKS": tasks, "GRADLE_ARGS": gradle_args,
+                 "INPUT_MAVEN_ARGS": maven_args, "FLAGS_OUTCOME": outcome, "FLAGS": self.CHOSEN,
+                 **(environment or {})},
+            cwd=self.project, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        warnings = self.state / "warnings"
+        return ((self.project / "argv").read_text().splitlines(),
+                warnings.read_text() if warnings.exists() else "")
+
+    def ran(self):
+        return Path((self.project / "ran").read_text().strip()).name
+
+    def test_the_wrapper_runs_with_the_inputs_and_the_chosen_flags(self):
+        argv, warnings = self.build(maven_args="--batch-mode -Dyoriwake.version=x")
+        self.assertEqual(self.ran(), "mvnw")
+        self.assertEqual(argv, ["verify", "--batch-mode", "-Dyoriwake.version=x",
+                                *self.CHOSEN.split()])
+        self.assertEqual(warnings, "")
+
+    def test_without_a_wrapper_mvn_runs(self):
+        (self.project / "mvnw").unlink()
+        self.build()
+        self.assertEqual(self.ran(), "mvn")
+
+    def test_owned_flags_never_reach_maven_and_the_run_records(self):
+        for tasks, maven_args in (
+            ("verify", "-Dyoriwake.select"),
+            ("verify", "-D yoriwake.base=origin/x"),
+            ("verify", "--define yoriwake.trustedMaps=/tmp/mine.tsv"),
+            ("verify", "--define=yoriwake.fullRun"),
+            ("verify -Dyoriwake.observe=true", ""),
+        ):
+            owned = ya.owned_flags(tasks, "", maven_args)
+            self.assertTrue(owned, maven_args)
+            kept = [arg for arg in f"{tasks} {maven_args}".split()
+                    if arg not in owned and arg not in ("-D", "--define")]
+            argv, warnings = self.build(tasks, maven_args)
+            self.assertEqual(argv, [*kept, *MAVEN_OFF], maven_args)
+            self.assertIn("records every test", warnings)
+
+    def test_flags_that_could_not_be_chosen_turn_selection_off(self):
+        self.assertEqual(self.build(outcome="failure")[0], ["verify", *MAVEN_OFF])
+
+    def test_gradle_args_are_ignored_with_a_warning(self):
+        argv, warnings = self.build(gradle_args="--info")
+        self.assertEqual(argv, ["verify", *self.CHOSEN.split()])
+        self.assertIn("gradle-args input is ignored on maven", warnings)
+
+    def test_an_owned_flag_in_maven_args_the_variable_makes_the_run_record(self):
+        argv, warnings = self.build(
+            environment={"MAVEN_ARGS": "-B -Dyoriwake.select=true -D yoriwake.observe -T 2"})
+        self.assertEqual(argv, ["verify", *MAVEN_OFF])
+        self.assertIn("-Dyoriwake.select=true (MAVEN_ARGS)", warnings)
+        # Whichever of MAVEN_ARGS and the command line Maven lets win, neither selects.
+        self.assertEqual((self.project / "maven-args").read_text().strip(), "-B -T 2")
+        self.assertEqual(self.output.read_text(),
+                         f"kind=record\nflags={' '.join(MAVEN_OFF)}\n")
+
+    def test_maven_args_without_an_owned_flag_reach_maven_unchanged(self):
+        self.build(environment={"MAVEN_ARGS": "-B -Dyoriwake.version=x"})
+        self.assertEqual((self.project / "maven-args").read_text().strip(),
+                         "-B -Dyoriwake.version=x")
+        self.assertEqual(self.output.read_text(), "")
+
+    def test_an_owned_flag_in_the_nearest_maven_config_makes_the_run_record(self):
+        mvn = self.tmp / "repo" / ".mvn"
+        mvn.mkdir()
+        (mvn / "maven.config").write_text("-B\n-Dyoriwake.select\n")
+        argv, warnings = self.build()
+        self.assertEqual(argv, ["verify", *MAVEN_OFF])
+        self.assertIn("-Dyoriwake.select (", warnings)
+        self.assertIn("maven.config", warnings)
+
+    def test_a_maven_config_beyond_the_nearest_mvn_directory_is_not_read(self):
+        (self.tmp / "repo" / ".mvn").mkdir()
+        (self.tmp / "repo" / ".mvn" / "maven.config").write_text("-Dyoriwake.select\n")
+        (self.project / ".mvn").mkdir()
+        self.assertEqual(self.build()[0], ["verify", *self.CHOSEN.split()])
+
+    def test_other_properties_in_the_configuration_change_nothing(self):
+        (self.project / ".mvn").mkdir()
+        (self.project / ".mvn" / "maven.config").write_text("-Dyoriwake.version=x -T 4\n")
+        argv, warnings = self.build(environment={"MAVEN_ARGS": "-Dyoriwake.isolatedCapture"})
+        self.assertEqual(argv, ["verify", *self.CHOSEN.split()])
+        self.assertEqual(warnings, "")
+
+
+@unittest.skipUnless(shutil.which("bash"), "bash is not installed")
+class ToolStep(unittest.TestCase):
+    """The build tool, decided once before every other step."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.script = self.tmp / "tool-step.sh"
+        self.script.write_text(step_script("tool"))
+
+    def tool(self, value, *files):
+        project = Path(tempfile.mkdtemp(dir=self.tmp))
+        for name in files:
+            (project / name).write_text("")
+        out = project / "output"
+        out.write_text("")
+        result = subprocess.run(
+            ["bash", "-e", str(self.script)],
+            env={"PATH": os.environ["PATH"], "GITHUB_OUTPUT": str(out),
+                 "INPUT_BUILD_TOOL": value, "INPUT_WORKING_DIRECTORY": project.name},
+            cwd=self.tmp, capture_output=True, text=True,
+        )
+        return result, out.read_text().strip()
+
+    def test_auto_prefers_gradle_then_maven_then_gradle(self):
+        for files, expected in ((("gradlew", "pom.xml"), "gradle"), (("pom.xml",), "maven"),
+                                ((), "gradle"), (("mvnw", "pom.xml"), "maven")):
+            result, output = self.tool("auto", *files)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(output, f"tool={expected}", files)
+
+    def test_a_named_tool_wins_over_the_files(self):
+        self.assertEqual(self.tool("maven", "gradlew")[1], "tool=maven")
+        self.assertEqual(self.tool("gradle", "pom.xml")[1], "tool=gradle")
+
+    def test_an_unknown_tool_fails_and_names_the_input(self):
+        result, output = self.tool("ant", "pom.xml")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("build-tool", result.stdout)
+        self.assertEqual(output, "")
+
+
+
+@unittest.skipUnless(shutil.which("bash"), "bash is not installed")
+class SetupMapDirectory(unittest.TestCase):
+    """The map directory the cache steps act on: where the build tool writes its maps."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.script = self.tmp / "setup-step.sh"
+        self.script.write_text(step_script("setup"))
+        self.workspace = self.tmp / "workspace"
+        (self.workspace / "repo" / "service").mkdir(parents=True)
+
+    def map_dir(self, tool, working_directory, map_dir=""):
+        out = self.tmp / "output"
+        out.write_text("")
+        result = subprocess.run(
+            ["bash", "-e", str(self.script)],
+            env={"PATH": os.environ["PATH"], "GITHUB_OUTPUT": str(out),
+                 "RUNNER_TEMP": str(self.tmp), "GITHUB_ACTION": "yoriwake", "TOOL": tool,
+                 "INPUT_KEY": "", "INPUT_MAP_DIR": map_dir,
+                 "INPUT_WORKING_DIRECTORY": working_directory, "MAP_FORMAT": "7",
+                 "WORKFLOW": "w", "JOB": "j", "OS": "Linux", "SHA": "c0ffee"},
+            cwd=self.workspace, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return dict(line.split("=", 1) for line in out.read_text().splitlines())["map-dir"]
+
+    def test_gradle_keeps_its_maps_under_the_working_directory(self):
+        (self.workspace / "repo" / ".mvn").mkdir()
+        self.assertEqual(self.map_dir("gradle", "repo/service"), "repo/service/.gradle/yoriwake")
+        self.assertEqual(self.map_dir("gradle", "."), ".gradle/yoriwake")
+
+    def test_maven_s_maps_sit_under_the_nearest_mvn_directory(self):
+        self.assertEqual(self.map_dir("maven", "repo/service"), "repo/service/.yoriwake/yoriwake")
+        self.assertEqual(self.map_dir("maven", "."), ".yoriwake/yoriwake")
+        (self.workspace / "repo" / ".mvn").mkdir()
+        self.assertEqual(self.map_dir("maven", "repo/service"), "repo/.yoriwake/yoriwake")
+        (self.workspace / "repo" / "service" / ".mvn").mkdir()
+        self.assertEqual(self.map_dir("maven", "repo/service/"), "repo/service/.yoriwake/yoriwake")
+
+    def test_the_map_dir_input_wins(self):
+        (self.workspace / "repo" / ".mvn").mkdir()
+        self.assertEqual(self.map_dir("maven", "repo/service", "elsewhere"), "elsewhere")
 
 
 if __name__ == "__main__":

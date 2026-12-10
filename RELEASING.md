@@ -18,8 +18,9 @@ the same plugin release: its minor version names the plugin release, its patch i
 After the plugin's `v<version>` is tagged and published to the Gradle Plugin Portal, on a branch of
 `main`, merged by a pull request:
 
-1. `fixture/settings.gradle.kts` defaults to the plugin's `<version>`, so the test workflow runs the
-   released plugin when dispatched without a `plugin-ref`.
+1. `fixture/settings.gradle.kts` and `fixture/pom.xml`'s `yoriwake.version` default to the plugin's
+   `<version>`, so the test workflow runs the released plugin when dispatched without a
+   `plugin-ref`.
 2. The map format agrees with the plugin's at its tag:
 
    ```bash
