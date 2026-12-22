@@ -1,0 +1,25 @@
+// The test workflow only: `.github/selftest.py mirror` installs this into a job's Gradle user home.
+// The fixture's builds ask Google's mirror of Maven Central, as Central refuses a runner pool's
+// shared address with 429 under load. The Plugin Portal stays behind it, for the plugins Central
+// does not have and for a yoriwake release the mirror has not copied yet.
+
+// selftest.py's MIRROR: the two must name the same URL.
+def mirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
+
+gradle.settingsEvaluated { settings ->
+    def repositories = settings.pluginManagement.repositories
+    def first = repositories.maven {
+        name = 'centralMirror'
+        url = mirror
+    }
+    repositories.remove(first)
+    repositories.addFirst(first)
+}
+
+gradle.beforeProject { project ->
+    project.repositories.all { repository ->
+        if (repository instanceof MavenArtifactRepository && repository.url?.host == 'repo.maven.apache.org') {
+            repository.url = mirror
+        }
+    }
+}

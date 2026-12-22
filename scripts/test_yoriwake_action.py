@@ -5,9 +5,11 @@ plugin on its demo sample, so a change in what the plugin writes shows up here a
 """
 
 import hashlib
+import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -1381,6 +1383,42 @@ class CachedPaths(unittest.TestCase):
                 [maps, f"!{maps}/*/raw", f"!{maps}/*/selection.tsv"]
                 for maps in ("fixture/.gradle/yoriwake", "fixture/.yoriwake/yoriwake")
             ])
+
+
+class CentralMirror(unittest.TestCase):
+    """The test workflow's builds ask a mirror of Maven Central; the action users run does not."""
+
+    ROOT = Path(__file__).resolve().parent.parent
+
+    def test_every_job_that_builds_installs_the_mirror_before_its_first_build(self):
+        text = (self.ROOT / ".github" / "workflows" / "test.yml").read_text()
+        jobs = re.split(r"^  (?=[\w-]+:$)", text[text.index("\njobs:"):], flags=re.M)[1:]
+        building = [job for job in jobs if "actions/setup-java@" in job]
+        self.assertEqual(len(building), 6)
+        for job in building:
+            steps = re.split(r"^      - ", job, flags=re.M)[1:]
+            mirror = next(i for i, step in enumerate(steps)
+                          if "selftest.py mirror" in step or "ci.py central-mirror" in step)
+            first = next(i for i, step in enumerate(steps)
+                         if re.search(r"uses: \./|\./gradlew", step))
+            self.assertLess(mirror, first, job.splitlines()[0])
+
+    def test_the_action_does_not_name_the_mirror(self):
+        for name in ("action.yml", "scripts/yoriwake_action.py"):
+            self.assertNotIn("storage-download", (self.ROOT / name).read_text())
+
+    def test_the_gradle_script_and_the_maven_settings_name_one_url(self):
+        spec = importlib.util.spec_from_file_location("selftest", self.ROOT / ".github" / "selftest.py")
+        selftest = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(selftest)
+        with tempfile.TemporaryDirectory() as home:
+            selftest.install_mirror(f"{home}/g", f"{home}/m", answers=lambda: False)
+            self.assertEqual(list(Path(home).iterdir()), [])
+            selftest.install_mirror(f"{home}/g", f"{home}/m", answers=lambda: True)
+            for name in ("g/init.d/central-mirror.init.gradle", "m/settings.xml"):
+                self.assertIn(selftest.MIRROR, Path(home, name).read_text())
+            self.assertEqual(Path(home, "m/yoriwake-filters/groupId-yoriwake-from-central.txt").read_text(),
+                             "io.github.zeuspizza\n")
 
 
 def step_script(step_id):
