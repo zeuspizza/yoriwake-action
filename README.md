@@ -37,7 +37,7 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-      - uses: zeuspizza/yoriwake-action@v0.10.0
+      - uses: zeuspizza/yoriwake-action@v0.11.0
 ```
 
 On Maven the same job runs `./mvnw` when the working directory holds it, else `mvn`; the action
@@ -49,7 +49,7 @@ picks Maven when the working directory has a `pom.xml` and no `gradlew`:
           distribution: temurin
           java-version: '21'
           cache: maven
-      - uses: zeuspizza/yoriwake-action@v0.10.0
+      - uses: zeuspizza/yoriwake-action@v0.11.0
         with:
           tasks: verify
           maven-args: --batch-mode
@@ -58,8 +58,8 @@ picks Maven when the working directory has a `pom.xml` and no `gradlew`:
 The default checkout is enough: on a pull request the action fetches the base branch and deepens a
 shallow clone as far as it needs.
 
-Use the newest action release whose minor version is the plugin release your build applies: `v0.10.0`
-for plugin `0.10.0`. The cache key carries the map format of that plugin release, so an upgrade of both starts
+Use the newest action release whose minor version is the plugin release your build applies: `v0.11.0`
+for plugin `0.11.0`. The cache key carries the map format of that plugin release, so an upgrade of both starts
 from a cache miss rather than from a map the plugin would refuse. Releases are immutable, so a
 release's tag always names the code that was released; pin its commit SHA instead if your policy
 asks for one.
