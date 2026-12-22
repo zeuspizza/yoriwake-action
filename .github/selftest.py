@@ -1,5 +1,6 @@
 """The steps of the action's own test workflow that are not the action itself.
 
+    python3 .github/selftest.py mirror
     python3 .github/selftest.py payload push <branch> <file>
     python3 .github/selftest.py payload pull_request <base> <file> [label ...]
     python3 .github/selftest.py reset
@@ -14,6 +15,9 @@
 The fixture builds with Gradle, or with Maven when SELFTEST_TOOL is `maven`: the same sources and
 tests, read from that tool's test results and map directory.
 
+`mirror` points a CI job's Gradle and Maven at Google's mirror of Maven Central, which refuses a
+runner pool's shared address with 429 under load. The mirror copies a new release late, so on Maven
+Central itself stays for yoriwake's own files and nothing else. The action does none of this.
 `payload` writes an event payload for the action to read through YORIWAKE_EVENT_PATH, so one
 dispatched job can play every event. `reset` puts the fixture back between two runs of the action
 in one job: the source unchanged, and no test results or map, so what the next run reads comes
@@ -36,9 +40,47 @@ import re
 import shutil
 import subprocess
 import sys
+import urllib.request
 import xml.etree.ElementTree as ET
 
 FIXTURE = "fixture"
+
+# central-mirror.init.gradle names the same URL.
+MIRROR = "https://maven-central.storage-download.googleapis.com/maven2/"
+MIRROR_PROBE = "org/apache/maven/apache-maven/3.9.0/apache-maven-3.9.0.pom"
+MIRROR_INIT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "central-mirror.init.gradle")
+# The group filter keeps every other artifact away from the Central left beside the mirror; without
+# the last property Maven would first ask that Central for the list of prefixes it serves.
+MAVEN_SETTINGS = """<settings>
+  <mirrors>
+    <mirror>
+      <id>central-mirror</id>
+      <mirrorOf>central</mirrorOf>
+      <url>{mirror}</url>
+    </mirror>
+  </mirrors>
+  <profiles>
+    <profile>
+      <id>yoriwake-from-central</id>
+      <properties>
+        <aether.remoteRepositoryFilter.groupId>true</aether.remoteRepositoryFilter.groupId>
+        <aether.remoteRepositoryFilter.groupId.basedir>{filters}</aether.remoteRepositoryFilter.groupId.basedir>
+        <aether.remoteRepositoryFilter.prefixes.yoriwake-from-central>false</aether.remoteRepositoryFilter.prefixes.yoriwake-from-central>
+      </properties>
+      <pluginRepositories>
+        <pluginRepository>
+          <id>yoriwake-from-central</id>
+          <url>https://repo.maven.apache.org/maven2/</url>
+          <snapshots><enabled>false</enabled></snapshots>
+        </pluginRepository>
+      </pluginRepositories>
+    </profile>
+  </profiles>
+  <activeProfiles>
+    <activeProfile>yoriwake-from-central</activeProfile>
+  </activeProfiles>
+</settings>
+"""
 TOOL_RESULTS = {
     "gradle": f"{FIXTURE}/build/test-results/test",
     "maven": f"{FIXTURE}/target/surefire-reports",
@@ -271,9 +313,36 @@ def check(args):
     return 1 if problems else 0
 
 
+def mirror_answers():
+    request = urllib.request.Request(MIRROR + MIRROR_PROBE, method="HEAD")
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            return response.status == 200
+    except OSError:
+        return False
+
+
+def install_mirror(gradle_home, maven_home, answers=mirror_answers):
+    """Replaces the settings.xml setup-java wrote, whose server credentials no job here uses."""
+    if not answers():
+        print(f"{MIRROR} did not answer, so the builds ask Maven Central")
+        return
+    init_dir = os.path.join(gradle_home, "init.d")
+    filters = os.path.join(maven_home, "yoriwake-filters")
+    os.makedirs(init_dir, exist_ok=True)
+    os.makedirs(filters, exist_ok=True)
+    shutil.copy(MIRROR_INIT, init_dir)
+    with open(os.path.join(filters, "groupId-yoriwake-from-central.txt"), "w", encoding="utf-8") as handle:
+        handle.write("io.github.zeuspizza\n")
+    with open(os.path.join(maven_home, "settings.xml"), "w", encoding="utf-8") as handle:
+        handle.write(MAVEN_SETTINGS.format(mirror=MIRROR, filters=filters))
+    print(f"the builds ask {MIRROR} before Maven Central")
+
+
 def main():
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("mirror")
     write = commands.add_parser("payload")
     write.add_argument("event")
     write.add_argument("base")
@@ -303,6 +372,11 @@ def main():
     assertion.add_argument("--observed", action="store_true")
     assertion.add_argument("--warning")
     args = parser.parse_args()
+    if args.command == "mirror":
+        home = os.path.expanduser("~")
+        install_mirror(os.environ.get("GRADLE_USER_HOME") or os.path.join(home, ".gradle"),
+                       os.path.join(home, ".m2"))
+        return 0
     if args.command == "payload":
         payload(args.event, args.base, args.file, args.labels)
         return 0

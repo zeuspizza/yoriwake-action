@@ -114,6 +114,8 @@ jobs:
           java-version: '21'
       - if: matrix.tool == 'gradle'
         uses: gradle/actions/setup-gradle@3f5f9adaf7d9fecd50b5935e54106014257a94e6 # v6.4.0
+      - name: Central's mirror first
+        run: python3 .github/selftest.py mirror
       - id: yoriwake
         uses: ./
         with:
@@ -220,6 +222,8 @@ jobs:
           distribution: temurin
           java-version: ${{ steps.recorded.outputs.java || '21' }}
       - uses: gradle/actions/setup-gradle@3f5f9adaf7d9fecd50b5935e54106014257a94e6 # v6.4.0
+      - name: Central's mirror first
+        run: python3 pr/.github/selftest.py mirror
       - name: cache key prefix
         env:
           OS: ${{ runner.os }}
@@ -359,6 +363,8 @@ jobs:
           distribution: temurin
           java-version: '21'
       - uses: gradle/actions/setup-gradle@3f5f9adaf7d9fecd50b5935e54106014257a94e6 # v6.4.0
+      - name: Central's mirror first
+        run: python3 pr/.github/selftest.py mirror
       - name: cache key prefixes
         env:
           OS: ${{ runner.os }}
@@ -436,6 +442,10 @@ jobs:
           distribution: temurin
           java-version: '21'
       - uses: gradle/actions/setup-gradle@3f5f9adaf7d9fecd50b5935e54106014257a94e6 # v6.4.0
+      # yoriwake's own checkout has the step from 0.7.0 on; an older ref resolves from Central.
+      - name: Central's mirror first
+        continue-on-error: true
+        run: python3 .github/ci.py central-mirror
       - run: >-
           ./gradlew :plugin:publishToMavenLocal :maven:publishToMavenLocal
           -PreleaseVersion=0.0.0-test --console=plain
@@ -473,6 +483,8 @@ jobs:
           distribution: temurin
           java-version: '21'
       - uses: gradle/actions/setup-gradle@3f5f9adaf7d9fecd50b5935e54106014257a94e6 # v6.4.0
+      - name: Central's mirror first
+        run: python3 .github/selftest.py mirror
       - if: env.BUILT_PLUGIN == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -818,6 +830,8 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+      - name: Central's mirror first
+        run: python3 .github/selftest.py mirror
       - if: env.BUILT_PLUGIN == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
