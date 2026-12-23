@@ -14,8 +14,8 @@ narrows only from a map a run of the default branch recorded.
 
 The build must apply the plugin (`io.github.zeuspizza.yoriwake` on Gradle,
 `io.github.zeuspizza:yoriwake-maven-plugin` with `<extensions>true</extensions>` on Maven), and the
-runner needs Python 3.8 or later (every GitHub-hosted runner has it). It is tested on Linux and
-macOS runners.
+runner needs Python 3.8 or later and, on Windows, Git Bash (every GitHub-hosted runner has them). It
+is tested on Linux, macOS and Windows runners.
 
 ```yaml
 on:
@@ -263,9 +263,9 @@ proves nothing. These jobs, and a dispatched run without `plugin-ref`, apply the
 `fixture/settings.gradle.kts` names.
 
 The fixture also builds with Maven (`fixture/pom.xml`, the same sources and tests). A pull request
-runs the action on Maven under the real event on Linux, and a dispatched run's `events-maven` job
-records and saves on a push, checks the saved entry, and narrows a pull request, on the plugin
-release the pom names or the one `plugin-ref` builds.
+runs the action on Maven under the real event on Linux and Windows, and a dispatched run's
+`events-maven` job records and saves on a push, checks the saved entry, and narrows a pull request,
+on the plugin release the pom names or the one `plugin-ref` builds.
 
 Maintainer's one-time check, which no workflow can open for itself: a pull request from a fork.
 Its run gets a fork's read-only token and runs the same jobs; they should end as on a pull request

@@ -136,7 +136,8 @@ def mutate():
 
 def craft(honest):
     """The honest map with Alpha credited to BetaTest instead of AlphaTest, in every file that
-    says which test executed or first loaded a class."""
+    says which test executed or first loaded a class. Lines end as the plugin ends them, on
+    every platform."""
     shutil.rmtree(MAPS, ignore_errors=True)
     shutil.copytree(honest, MAPS)
     for task in glob.glob(f"{MAPS}/*/"):
@@ -149,7 +150,7 @@ def craft(honest):
             "dev.demo.Beta,dev.demo.BetaTest", "dev.demo.Alpha,dev.demo.Beta,dev.demo.BetaTest")
         if edited.count("dev.demo.Alpha,") != text.count("dev.demo.Beta,dev.demo.BetaTest"):
             raise SystemExit(f"refusing: {coverage} is not the shape this edit expects")
-        with open(coverage, "w", encoding="utf-8") as handle:
+        with open(coverage, "w", encoding="utf-8", newline="\n") as handle:
             handle.write(edited)
         for name in ("first-touch.tsv", "named-touch.tsv"):
             path = f"{task}{name}"
@@ -162,7 +163,7 @@ def craft(honest):
             jvm = beta[0].split("\t")[0]
             lines = [line for line in lines if line not in alpha]
             lines.append(jvm + "\t" + alpha[0].split("\t", 1)[1])
-            with open(path, "w", encoding="utf-8") as handle:
+            with open(path, "w", encoding="utf-8", newline="\n") as handle:
                 handle.write("\n".join(sorted(lines)) + "\n")
     print(f"crafted {MAPS} from {honest}")
 

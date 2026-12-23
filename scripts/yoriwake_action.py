@@ -202,8 +202,12 @@ def choose_flags(event, payload, *, observe, isolated_capture, default_branch, m
 
 
 def _git(cwd, *args):
+    # A fetch without credentials fails instead of asking for them: Git for Windows would open a
+    # dialog nobody answers.
+    environment = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "Never"}
     try:
-        result = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True,
+        result = subprocess.run(["git", *args], cwd=cwd, capture_output=True, encoding="utf-8",
+                                errors="replace", stdin=subprocess.DEVNULL, env=environment,
                                 timeout=1800)
     except (OSError, subprocess.SubprocessError) as error:
         return 1, str(error)
@@ -560,7 +564,7 @@ def summarise(map_dir, since, commit, kind, flags, warnings, stage_dir):
     staged, observations, unreadable = [], [], []
     task_dirs = sorted(p for p in map_dir.iterdir() if p.is_dir()) if map_dir.is_dir() else []
     if not task_dirs:
-        lines.append(f"No map directory under `{cell(map_dir)}`: no test task applied the plugin, "
+        lines.append(f"No map directory under `{cell(map_dir.as_posix())}`: no test task applied the plugin, "
                      "or none ran.")
     else:
         lines += ["| Task | Map version | Run | Forced or declined | Tests run | Tests skipped |",
@@ -877,6 +881,9 @@ def main(argv):
     if len(argv) != 2 or argv[1] not in COMMANDS:
         print(f"usage: {Path(argv[0]).name} {{{'|'.join(COMMANDS)}}}", file=sys.stderr)
         return 2
+    # A Windows runner's code page cannot print every branch name, and a failed print would stop
+    # the step before its outputs.
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     COMMANDS[argv[1]]()
     return 0
 

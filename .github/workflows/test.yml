@@ -16,8 +16,9 @@ name: test
 #
 # Maven: the same fixture builds with `fixture/pom.xml` too. A pull request's `real-event` has a
 # Maven leg, and a dispatched run's `events-maven` plays the push, the saved entry and the pull
-# request on Linux; every other event, and macOS, stay on Gradle, as the steps they prove do not
-# depend on the build tool.
+# request on Linux and Windows; every other event, and macOS, stay on Gradle, as the steps they
+# prove do not depend on the build tool. `provenance` and `no-actions-read` run
+# on Linux only.
 #
 # Real events prove what a dispatched run cannot: the cache scopes GitHub gives a push to main
 # and a pull request, and the lookup against GitHub's own record of the runs. A push to main
@@ -63,9 +64,14 @@ jobs:
   helper:
     name: helper tests (${{ matrix.os }})
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest]
+        os: [ubuntu-24.04, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15 # a script that loops on one platform would hold its runner for hours
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -97,13 +103,19 @@ jobs:
     if: github.event_name == 'pull_request'
     name: real pull_request event (${{ matrix.os }}, ${{ matrix.tool }})
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest]
+        os: [ubuntu-24.04, macos-latest, windows-latest]
         tool: [gradle]
         include:
           - os: ubuntu-24.04
             tool: maven
+          - os: windows-latest
+            tool: maven
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -465,8 +477,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-latest]
+        os: [ubuntu-24.04, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     permissions:
       contents: read
       actions: read # to list the cache entries the action saved and read the digests it uploaded
@@ -812,8 +827,15 @@ jobs:
   events-maven:
     needs: plugin
     if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && needs.plugin.result != 'failure' }}
-    name: every event on Maven (ubuntu-24.04)
-    runs-on: ubuntu-24.04
+    name: every event on Maven (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     permissions:
       contents: read
       actions: read # to list the cache entries the action saved and read the digests it uploaded
