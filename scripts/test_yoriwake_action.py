@@ -28,6 +28,12 @@ import yoriwake_action as ya  # noqa: E402
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
+# What a child process needs of this one's environment; without SYSTEMROOT, Windows opens no socket.
+BASE_ENV = {name: os.environ[name] for name in ("PATH", "SYSTEMROOT") if name in os.environ}
+
+# By its path: Windows looks for a bare `bash` in System32 first, where WSL's is.
+BASH = shutil.which("bash")
+
 # A run that does not select says so, so a `yoriwake.select` in the build's gradle.properties
 # or environment cannot make it select.
 OFF = ["-Pyoriwake.select=false", "-Pyoriwake.observe=false"]
@@ -455,8 +461,8 @@ class DeepenALongHistory(unittest.TestCase):
             f"commit refs/heads/main\nmark :{n}\ncommitter t <t@example.com> {1700000000 + n} +0000\n"
             f"data 2\n{n % 10}\n" + (f"from :{n - 1}\n" if n > 1 else "") + "\n"
             for n in range(1, 601))
-        subprocess.run(["git", "fast-import", "--quiet"], cwd=origin, input=stream, text=True,
-                       check=True)
+        subprocess.run(["git", "fast-import", "--quiet"], cwd=origin,
+                       input=stream.encode(), check=True)
         stamp = git(origin, "rev-parse", "main~550")
         ws = tmp / "ws"
         git(tmp, "clone", "-q", "--depth=1", origin.as_uri(), str(ws))
@@ -648,7 +654,7 @@ class CommandLine(unittest.TestCase):
 
     def run_helper(self, command, env, cwd=None):
         full = {
-            "PATH": os.environ["PATH"],
+            **BASE_ENV,
             "GITHUB_OUTPUT": str(self.out),
             "YORIWAKE_STATE": str(self.state),
             **env,
@@ -829,7 +835,7 @@ class CommandLine(unittest.TestCase):
 
     @staticmethod
     def tree(root):
-        return {str(path.relative_to(root)): path.read_bytes()
+        return {path.relative_to(root).as_posix(): path.read_bytes()
                 for path in sorted(root.rglob("*")) if path.is_file()}
 
     def test_the_save_sees_no_raw_records_or_selection_record_and_the_job_gets_them_back(self):
@@ -1024,7 +1030,7 @@ class Trusted(unittest.TestCase):
             "repository": {"default_branch": "main", "id": int(REPO_ID)},
         }))
         full = {
-            "PATH": os.environ["PATH"],
+            **BASE_ENV,
             "GITHUB_OUTPUT": str(self.out),
             "GITHUB_EVENT_NAME": event,
             "GITHUB_EVENT_PATH": str(events),
@@ -1252,7 +1258,7 @@ class Digests(unittest.TestCase):
     def digests(self, key=KEY):
         result = subprocess.run(
             [sys.executable, str(Path(ya.__file__)), "digests"],
-            env={"PATH": os.environ["PATH"], "GITHUB_OUTPUT": str(self.out),
+            env={**BASE_ENV, "GITHUB_OUTPUT": str(self.out),
                  "YORIWAKE_STATE": str(self.tmp / "state"), "YORIWAKE_MAP_DIR": str(self.maps),
                  "YORIWAKE_CACHE_KEY": key},
             capture_output=True, text=True)
@@ -1421,6 +1427,12 @@ class CentralMirror(unittest.TestCase):
                              "io.github.zeuspizza\n")
 
 
+def write_script(path, text):
+    """An executable script with the line endings a shell reads on every platform."""
+    path.write_bytes(text.encode())
+    path.chmod(0o755)
+
+
 def step_script(step_id):
     """The `run` block of one of action.yml's steps, as bash receives it."""
     lines = (Path(__file__).resolve().parent.parent / "action.yml").read_text().splitlines()
@@ -1434,7 +1446,7 @@ def step_script(step_id):
     return "\n".join(body) + "\n"
 
 
-@unittest.skipUnless(shutil.which("bash"), "bash is not installed")
+@unittest.skipUnless(BASH, "bash is not installed")
 class GradleStepDropsOwnedFlags(unittest.TestCase):
     """Only the build step's bash keeps the user's yoriwake flags off the real Gradle command,
     and it must drop exactly what `owned_flags` names, or a run that records could select."""
@@ -1444,10 +1456,9 @@ class GradleStepDropsOwnedFlags(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         gradlew = self.tmp / "gradlew"
-        gradlew.write_text('#!/bin/sh\nfor arg in "$@"; do echo "$arg"; done > argv\n')
-        gradlew.chmod(0o755)
+        write_script(gradlew, '#!/bin/sh\nfor arg in "$@"; do echo "$arg"; done > argv\n')
         self.script = self.tmp / "build-step.sh"
-        self.script.write_text(step_script("build"))
+        write_script(self.script, step_script("build"))
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -1456,8 +1467,8 @@ class GradleStepDropsOwnedFlags(unittest.TestCase):
         self.output = self.tmp / "output"
         self.output.write_text("")
         result = subprocess.run(
-            ["bash", "-e", str(self.script)],
-            env={"PATH": os.environ["PATH"], "STATE": "", "TASKS": tasks,
+            [BASH, "-e", str(self.script)],
+            env={**BASE_ENV, "STATE": "", "TASKS": tasks,
                  "GITHUB_OUTPUT": str(self.output), "GRADLE_ARGS": gradle_args,
                  "FLAGS_OUTCOME": outcome, "FLAGS": self.CHOSEN, **environment},
             cwd=self.tmp, capture_output=True, text=True,
@@ -1511,7 +1522,7 @@ class GradleStepDropsOwnedFlags(unittest.TestCase):
 
 
 
-@unittest.skipUnless(shutil.which("bash"), "bash is not installed")
+@unittest.skipUnless(BASH, "bash is not installed")
 class MavenBuildStep(unittest.TestCase):
     """On Maven the build step runs the wrapper or `mvn` with user properties, and no yoriwake
     flag the action did not choose reaches Maven from the inputs, MAVEN_ARGS or maven.config."""
@@ -1528,10 +1539,9 @@ class MavenBuildStep(unittest.TestCase):
         recorder = ('#!/bin/sh\necho "$0" > ran\necho "${MAVEN_ARGS-unset}" > maven-args\n'
                     'for arg in "$@"; do echo "$arg"; done > argv\n')
         for path in (self.bin / "mvn", self.project / "mvnw"):
-            path.write_text(recorder)
-            path.chmod(0o755)
+            write_script(path, recorder)
         self.script = self.tmp / "build-step.sh"
-        self.script.write_text(step_script("build"))
+        write_script(self.script, step_script("build"))
         self.state = self.tmp / "state"
         self.state.mkdir()
 
@@ -1540,8 +1550,8 @@ class MavenBuildStep(unittest.TestCase):
         self.output = self.tmp / "output"
         self.output.write_text("")
         result = subprocess.run(
-            ["bash", "-e", str(self.script)],
-            env={"PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}", "STATE": str(self.state),
+            [BASH, "-e", str(self.script)],
+            env={**BASE_ENV, "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}", "STATE": str(self.state),
                  "GITHUB_OUTPUT": str(self.output), "TOOL": "maven", "TASKS": tasks, "GRADLE_ARGS": gradle_args,
                  "INPUT_MAVEN_ARGS": maven_args, "FLAGS_OUTCOME": outcome, "FLAGS": self.CHOSEN,
                  **(environment or {})},
@@ -1630,7 +1640,7 @@ class MavenBuildStep(unittest.TestCase):
         self.assertEqual(warnings, "")
 
 
-@unittest.skipUnless(shutil.which("bash"), "bash is not installed")
+@unittest.skipUnless(BASH, "bash is not installed")
 class ToolStep(unittest.TestCase):
     """The build tool, decided once before every other step."""
 
@@ -1638,7 +1648,7 @@ class ToolStep(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.script = self.tmp / "tool-step.sh"
-        self.script.write_text(step_script("tool"))
+        write_script(self.script, step_script("tool"))
 
     def tool(self, value, *files):
         project = Path(tempfile.mkdtemp(dir=self.tmp))
@@ -1647,8 +1657,8 @@ class ToolStep(unittest.TestCase):
         out = project / "output"
         out.write_text("")
         result = subprocess.run(
-            ["bash", "-e", str(self.script)],
-            env={"PATH": os.environ["PATH"], "GITHUB_OUTPUT": str(out),
+            [BASH, "-e", str(self.script)],
+            env={**BASE_ENV, "GITHUB_OUTPUT": str(out),
                  "INPUT_BUILD_TOOL": value, "INPUT_WORKING_DIRECTORY": project.name},
             cwd=self.tmp, capture_output=True, text=True,
         )
@@ -1673,7 +1683,7 @@ class ToolStep(unittest.TestCase):
 
 
 
-@unittest.skipUnless(shutil.which("bash"), "bash is not installed")
+@unittest.skipUnless(BASH, "bash is not installed")
 class SetupMapDirectory(unittest.TestCase):
     """The map directory the cache steps act on: where the build tool writes its maps."""
 
@@ -1681,7 +1691,7 @@ class SetupMapDirectory(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.script = self.tmp / "setup-step.sh"
-        self.script.write_text(step_script("setup"))
+        write_script(self.script, step_script("setup"))
         self.workspace = self.tmp / "workspace"
         (self.workspace / "repo" / "service").mkdir(parents=True)
 
@@ -1689,13 +1699,13 @@ class SetupMapDirectory(unittest.TestCase):
         out = self.tmp / "output"
         out.write_text("")
         result = subprocess.run(
-            ["bash", "-e", str(self.script)],
-            env={"PATH": os.environ["PATH"], "GITHUB_OUTPUT": str(out),
+            [BASH, "-e", str(self.script)],
+            env={**BASE_ENV, "GITHUB_OUTPUT": str(out),
                  "RUNNER_TEMP": str(self.tmp), "GITHUB_ACTION": "yoriwake", "TOOL": tool,
                  "INPUT_KEY": "", "INPUT_MAP_DIR": map_dir,
                  "INPUT_WORKING_DIRECTORY": working_directory, "MAP_FORMAT": "7",
                  "WORKFLOW": "w", "JOB": "j", "OS": "Linux", "SHA": "c0ffee"},
-            cwd=self.workspace, capture_output=True, text=True,
+            cwd=self.workspace, capture_output=True, text=True, timeout=60,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         return dict(line.split("=", 1) for line in out.read_text().splitlines())["map-dir"]
@@ -1712,6 +1722,13 @@ class SetupMapDirectory(unittest.TestCase):
         self.assertEqual(self.map_dir("maven", "repo/service"), "repo/.yoriwake/yoriwake")
         (self.workspace / "repo" / "service" / ".mvn").mkdir()
         self.assertEqual(self.map_dir("maven", "repo/service/"), "repo/service/.yoriwake/yoriwake")
+
+    def test_an_absolute_working_directory_ends_the_search_at_the_file_system_s_root(self):
+        service = str(self.workspace / "repo" / "service")
+        self.assertEqual(Path(self.map_dir("maven", service)), Path(service, ".yoriwake/yoriwake"))
+        (self.workspace / "repo" / ".mvn").mkdir()
+        self.assertEqual(Path(self.map_dir("maven", service)),
+                         self.workspace / "repo" / ".yoriwake" / "yoriwake")
 
     def test_the_map_dir_input_wins(self):
         (self.workspace / "repo" / ".mvn").mkdir()
