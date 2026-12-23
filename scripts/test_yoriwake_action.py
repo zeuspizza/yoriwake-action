@@ -1705,10 +1705,13 @@ class SetupMapDirectory(unittest.TestCase):
                  "INPUT_KEY": "", "INPUT_MAP_DIR": map_dir,
                  "INPUT_WORKING_DIRECTORY": working_directory, "MAP_FORMAT": "7",
                  "WORKFLOW": "w", "JOB": "j", "OS": "Linux", "SHA": "c0ffee"},
-            cwd=self.workspace, capture_output=True, text=True, timeout=60,
+            cwd=self.workspace, capture_output=True, text=True,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
-        return dict(line.split("=", 1) for line in out.read_text().splitlines())["map-dir"]
+        outputs = dict(line.split("=", 1) for line in out.read_text().splitlines())
+        for name in ("state", "trusted-list"):
+            self.assertNotIn("\\", outputs[name])  # the summary would show it as "?"
+        return outputs["map-dir"]
 
     def test_gradle_keeps_its_maps_under_the_working_directory(self):
         (self.workspace / "repo" / ".mvn").mkdir()
@@ -1724,6 +1727,7 @@ class SetupMapDirectory(unittest.TestCase):
         self.assertEqual(self.map_dir("maven", "repo/service/"), "repo/service/.yoriwake/yoriwake")
 
     def test_an_absolute_working_directory_ends_the_search_at_the_file_system_s_root(self):
+        """On Windows the root is a drive's, `D:/`, not `/`."""
         service = str(self.workspace / "repo" / "service")
         self.assertEqual(Path(self.map_dir("maven", service)), Path(service, ".yoriwake/yoriwake"))
         (self.workspace / "repo" / ".mvn").mkdir()

@@ -129,7 +129,8 @@ runs:
         OS: ${{ runner.os }}
         SHA: ${{ github.sha }}
       run: |
-        state="$RUNNER_TEMP/yoriwake-action/$GITHUB_ACTION"
+        # Forward slashes on Windows too, where the summary would show each backslash as a "?".
+        state="${RUNNER_TEMP//\\//}/yoriwake-action/$GITHUB_ACTION"
         rm -rf "$state"
         mkdir -p "$state"
         echo "state=$state" >> "$GITHUB_OUTPUT"
@@ -159,7 +160,7 @@ runs:
         maps=.gradle/yoriwake
         if [ "$TOOL" = maven ]; then
           maps=.yoriwake/yoriwake
-          while [ ! -d "$root/.mvn" ] && [ "$root" != . ] && [ "$root" != / ]; do root=$(dirname "$root"); done
+          while [ ! -d "$root/.mvn" ] && [ "$root" != "$(dirname "$root")" ]; do root=$(dirname "$root"); done
           if [ ! -d "$root/.mvn" ]; then root="${INPUT_WORKING_DIRECTORY%/}"; fi
         fi
         map_dir="${INPUT_MAP_DIR:-$root/$maps}"

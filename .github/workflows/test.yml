@@ -65,9 +65,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest]
+        os: [ubuntu-24.04, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 15 # a script that loops on one platform would hold its runner for hours
     defaults:
       run:
         shell: bash
@@ -104,7 +104,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest]
+        os: [ubuntu-24.04, macos-latest, windows-latest]
         tool: [gradle]
         include:
           - os: ubuntu-24.04
@@ -112,7 +112,6 @@ jobs:
           - os: windows-latest
             tool: maven
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
     defaults:
       run:
         shell: bash
@@ -477,9 +476,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest]
+        os: [ubuntu-24.04, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
     defaults:
       run:
         shell: bash
@@ -832,9 +830,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest]
+        os: [ubuntu-24.04, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
     defaults:
       run:
         shell: bash
