@@ -451,6 +451,13 @@ class Deepen(unittest.TestCase):
         self.assertFalse(ya.deepen("main", plain / "maps", plain).ready)
 
 
+class GitNeverAsks(unittest.TestCase):
+    def test_git_runs_without_a_prompt_or_a_dialog_for_credentials(self):
+        code, seen = ya._git(None, "-c", "alias.seen=!echo $GIT_TERMINAL_PROMPT $GCM_INTERACTIVE; cat",
+                             "seen")
+        self.assertEqual((code, seen), (0, "0 Never"))
+
+
 class DeepenALongHistory(unittest.TestCase):
     def test_a_capture_commit_beyond_the_last_depth_is_reached_by_unshallowing(self):
         tmp = Path(tempfile.mkdtemp())
@@ -630,6 +637,7 @@ class Summary(unittest.TestCase):
     def test_no_map_directory_says_so(self):
         text, staged = self.summarise(kind="record", flags="")
         self.assertIn("No map directory", text)
+        self.assertIn("/maps`", text)
         self.assertEqual(staged, [])
 
     def test_text_from_the_files_cannot_break_the_table(self):
@@ -691,6 +699,21 @@ class CommandLine(unittest.TestCase):
                      f"-Pyoriwake.trustedMaps={self.state / 'trusted.tsv'} -Pyoriwake.fullRun",
             "save": "false",
         })
+
+    def test_flags_are_chosen_for_a_branch_the_console_s_code_page_cannot_print(self):
+        (self.state / "trusted.tsv").write_text(f"test-7f007aca\t{'ab' * 32}\n")
+        result = self.run_helper("flags", {
+            "PYTHONIOENCODING": "cp1252",
+            "GITHUB_EVENT_NAME": "pull_request",
+            "GITHUB_EVENT_PATH": self.payload(pull_request(base="\u6a5f\u80fd")),
+            "YORIWAKE_MAP_RESTORED": "true",
+            "YORIWAKE_HISTORY_READY": "true",
+            "YORIWAKE_TASKS": "test",
+            "YORIWAKE_TRUSTED_LIST": str(self.state / "trusted.tsv"),
+            "YORIWAKE_TRUSTED_OUTCOME": "success",
+        })
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("kind=select\n", self.out.read_text(encoding="utf-8"))
 
     def test_flags_reads_the_build_tool_from_the_environment(self):
         (self.state / "trusted.tsv").write_text(f"test-7f007aca\t{'ab' * 32}\n")
@@ -1620,11 +1643,13 @@ class MavenBuildStep(unittest.TestCase):
     def test_an_owned_flag_in_the_nearest_maven_config_makes_the_run_record(self):
         mvn = self.tmp / "repo" / ".mvn"
         mvn.mkdir()
-        (mvn / "maven.config").write_text("-B\n-Dyoriwake.select\n")
-        argv, warnings = self.build()
-        self.assertEqual(argv, ["verify", *MAVEN_OFF])
-        self.assertIn("-Dyoriwake.select (", warnings)
-        self.assertIn("maven.config", warnings)
+        for ending in ("\n", "\r\n"):
+            (mvn / "maven.config").write_bytes(f"-B{ending}-Dyoriwake.select{ending}".encode())
+            (self.state / "warnings").unlink(missing_ok=True)
+            argv, warnings = self.build()
+            self.assertEqual(argv, ["verify", *MAVEN_OFF], repr(ending))
+            self.assertIn("-Dyoriwake.select (", warnings)
+            self.assertIn("maven.config", warnings)
 
     def test_a_maven_config_beyond_the_nearest_mvn_directory_is_not_read(self):
         (self.tmp / "repo" / ".mvn").mkdir()
