@@ -1694,8 +1694,9 @@ class SetupMapDirectory(unittest.TestCase):
         write_script(self.script, step_script("setup"))
         self.workspace = self.tmp / "workspace"
         (self.workspace / "repo" / "service").mkdir(parents=True)
+        (self.tmp / "bin").mkdir()
 
-    def map_dir(self, tool, working_directory, map_dir=""):
+    def map_dir(self, tool, working_directory, map_dir="", **environment):
         out = self.tmp / "output"
         out.write_text("")
         result = subprocess.run(
@@ -1704,13 +1705,14 @@ class SetupMapDirectory(unittest.TestCase):
                  "RUNNER_TEMP": str(self.tmp), "GITHUB_ACTION": "yoriwake", "TOOL": tool,
                  "INPUT_KEY": "", "INPUT_MAP_DIR": map_dir,
                  "INPUT_WORKING_DIRECTORY": working_directory, "MAP_FORMAT": "7",
-                 "WORKFLOW": "w", "JOB": "j", "OS": "Linux", "SHA": "c0ffee"},
-            cwd=self.workspace, capture_output=True, text=True,
+                 "WORKFLOW": "w", "JOB": "j", "OS": "Linux", "SHA": "c0ffee",
+                 **environment},
+            cwd=self.workspace, capture_output=True, text=True, timeout=60,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         outputs = dict(line.split("=", 1) for line in out.read_text().splitlines())
-        for name in ("state", "trusted-list"):
-            self.assertNotIn("\\", outputs[name])  # the summary would show it as "?"
+        self.assertEqual(outputs["trusted-list"], f"{outputs['state']}/trusted.tsv")
+        self.state = outputs["state"]
         return outputs["map-dir"]
 
     def test_gradle_keeps_its_maps_under_the_working_directory(self):
@@ -1727,12 +1729,24 @@ class SetupMapDirectory(unittest.TestCase):
         self.assertEqual(self.map_dir("maven", "repo/service/"), "repo/service/.yoriwake/yoriwake")
 
     def test_an_absolute_working_directory_ends_the_search_at_the_file_system_s_root(self):
-        """On Windows the root is a drive's, `D:/`, not `/`."""
         service = str(self.workspace / "repo" / "service")
         self.assertEqual(Path(self.map_dir("maven", service)), Path(service, ".yoriwake/yoriwake"))
         (self.workspace / "repo" / ".mvn").mkdir()
         self.assertEqual(Path(self.map_dir("maven", service)),
                          self.workspace / "repo" / ".yoriwake" / "yoriwake")
+
+    def test_the_search_ends_at_a_drive_s_root(self):
+        """`D:/` is its own parent for the `dirname` of Git Bash, which the one here stands in for."""
+        write_script(self.tmp / "bin" / "dirname",
+                     '#!/bin/sh\ncase "$1" in D:/*/*) echo "${1%/*}" ;; *) echo D:/ ;; esac\n')
+        self.assertEqual(
+            self.map_dir("maven", "D:/a/service",
+                         PATH=f"{self.tmp / 'bin'}{os.pathsep}{os.environ['PATH']}"),
+            "D:/a/service/.yoriwake/yoriwake")
+
+    def test_the_state_s_path_has_forward_slashes_for_the_summary(self):
+        self.map_dir("gradle", ".", RUNNER_TEMP="runner\\temp")
+        self.assertEqual(self.state, "runner/temp/yoriwake-action/yoriwake")
 
     def test_the_map_dir_input_wins(self):
         (self.workspace / "repo" / ".mvn").mkdir()

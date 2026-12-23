@@ -17,7 +17,8 @@ name: test
 # Maven: the same fixture builds with `fixture/pom.xml` too. A pull request's `real-event` has a
 # Maven leg, and a dispatched run's `events-maven` plays the push, the saved entry and the pull
 # request on Linux and Windows; every other event, and macOS, stay on Gradle, as the steps they
-# prove do not depend on the build tool. The provenance jobs run on Linux only.
+# prove do not depend on the build tool. `provenance` and `no-actions-read` run
+# on Linux only.
 #
 # Real events prove what a dispatched run cannot: the cache scopes GitHub gives a push to main
 # and a pull request, and the lookup against GitHub's own record of the runs. A push to main
