@@ -31,8 +31,8 @@ request runs on the JDK main's entry was recorded on; another map format exits 3
 for the job's later steps; restored from the entry the action saved, none are, and the maps are.
 `check` asserts over what the fixture's tests did, from the test results and the plugin's
 decision records: log lines say what the build believed, these files say what it did. With
-`--linked` it also reads the job summary, which must link both broken tests to `Alpha`; a fixture on a plugin
-release before 0.13.0, which writes no `last-run.json`, leaves nothing to check.
+`--linked` it also prints and reads the job summary, which must link both broken tests to `Alpha`;
+on a plugin release before 0.13.0, which writes no `last-run.json`, it must name no failing test.
 """
 
 import argparse
@@ -256,22 +256,24 @@ def applied_plugin():
 
 
 def linked():
-    """What the newest job summary fails to say of the two broken tests."""
+    """What the newest job summary fails to say of the two broken tests, or says with a plugin
+    release that left nothing to say it from."""
+    paths = glob.glob(os.path.join(os.environ.get("RUNNER_TEMP", ""), "yoriwake-action", "*", "summary.md"))
+    if not paths:
+        return ["the action kept no copy of a job summary"]
+    with open(max(paths, key=os.path.getmtime), encoding="utf-8") as handle:
+        lines = handle.read().splitlines()
+    print("the job summary:", *(f"  | {line}" for line in lines), sep="\n")
     if not glob.glob(f"{MAPS}/*/raw/last-run.json"):
         plugin = applied_plugin()
         if plugin is None or plugin >= (0, 13):
             return ["the plugin wrote no last-run.json"]
-        print("no last-run.json, which plugin releases before 0.13.0 do not write: not checked")
-        return []
-    paths = glob.glob(os.path.join(os.environ.get("RUNNER_TEMP", ""), "yoriwake-action", "*", "summary.md"))
-    text = ""
-    if paths:
-        with open(max(paths, key=os.path.getmtime), encoding="utf-8") as handle:
-            text = handle.read()
+        print("a plugin release before 0.13.0: the summary names no failing test")
+        return [f"the job summary says {line!r}" for line in lines
+                if line.startswith("####") or "Test." in line]
     wanted = ["**Linked to this pull request (2)**", *(
         f"- `{test.partition('dev.demo.')[2]}()` ran `dev.demo.Alpha`" for test in sorted(BROKEN))]
-    lines = text.splitlines()
-    return [f"the job summary has no line {line!r}: {text!r}" for line in wanted if line not in lines]
+    return [f"the job summary has no line {line!r}" for line in wanted if line not in lines]
 
 
 def check(args):
