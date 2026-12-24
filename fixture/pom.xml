@@ -8,7 +8,7 @@
   <properties>
     <!-- The plugin under test: the released version by default, or the version a workflow job
          built from source and installed into the local Maven repository (-Dyoriwake.version=...). -->
-    <yoriwake.version>0.11.0</yoriwake.version>
+    <yoriwake.version>0.12.0</yoriwake.version>
     <maven.compiler.release>17</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
   </properties>
