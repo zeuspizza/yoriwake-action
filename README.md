@@ -196,6 +196,33 @@ failures, how many of them selection would have kept, would-be misses, and the t
 test time selection would have skipped. It shows counts only, never percentages or speedups, and it
 reads only the files this run wrote: a task with none reads "did not run".
 
+### The failing tests of a pull request
+
+With a plugin release from 0.13.0 on, the summary of a pull request whose tests failed opens with
+the failing tests, each under one of these:
+
+| Group | Meaning |
+|---|---|
+| Linked to this pull request | The test, or another test of its class, ran code this pull request changed, or its class declares a dependency on a changed file. The changed classes are named. |
+| Failing before | It has no such link, and it failed or was flaky in the default branch's map, which a run at the commit named saved. |
+| No link found | Neither. The test may be flaky, or the link is one yoriwake cannot see, such as through a configuration file: **the pull request can still be the cause**. A test that ran only code the base branch changed says so. |
+| Not placed | It cannot be told, and the line says why: the test is new or renamed, the run could not link every change to tests, or its map is not known to be one the default branch recorded. |
+
+It changes nothing about the run: a red job stays red, and nothing is run again.
+
+- When the list may miss a failure, as after a test JVM that crashed, it says so first.
+- What cannot be told apart counts as the pull request's own change.
+- The pull request's own code runs before the list is read and can change it. Read it as a hint of
+  where to look first, not as proof.
+- With the `yoriwake:full-run` label nothing is compared, so only "Failing before" can be told, and
+  the line says that the map's origin was not checked.
+- "54 of 4,050 failures had no link" was measured on yoriwake 0.11.0 over open source projects: one
+  class edited at a time, and the tests that then failed. It says how often a real cause goes unseen when code
+  was edited, not how likely it is that a failure without a link is unrelated.
+- The names of failing tests, changed classes and changed files appear in the summary, as code. What a
+  test failed with is not shown, since a message can hold a secret: the log has it.
+- It needs no permission beyond those above, on a fork's pull request too, and writes no comment.
+
 ## When it runs everything
 
 The action never fails a job for a step of its own, besides an unknown `build-tool` value; only

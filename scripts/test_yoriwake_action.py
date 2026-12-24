@@ -1778,5 +1778,628 @@ class SetupMapDirectory(unittest.TestCase):
         self.assertEqual(self.map_dir("maven", "repo/service", "elsewhere"), "elsewhere")
 
 
+JUPITER = "[engine:junit-jupiter]"
+ROUTER = {"name": "dev.demo.Router", "file": "app/src/main/java/dev/demo/Router.java"}
+BASES = {"name": "dev.demo.Base", "file": "app/src/main/java/dev/demo/Base.java"}
+DIGEST = "ab" * 32
+
+
+def jupiter_id(cls, method="works()"):
+    return f"{JUPITER}/[class:dev.demo.{cls}]/[method:{method}]"
+
+
+def failure(test, link="none", before="SUCCESSFUL", own=(), of_class=None, **more):
+    """One entry of `failures`, as the plugin writes it."""
+    of_class = list(own) if of_class is None else list(of_class)
+    return {"id": test, "type": "test", "outcome": "FAILED", "passedOnRetry": False,
+            "throwable": "java.lang.AssertionError", "inMap": link != "not-in-map",
+            "outcomeAtCapture": before, "link": link, "linkUnjudged": None, "changedClasses": list(own),
+            "changedClassCount": len(own), "classChangedClasses": of_class,
+            "classChangedClassCount": len(of_class), "rules": [], **more}
+
+
+def last_run(*failures, **more):
+    return {"version": 1, "task": ":test", "kind": "select", "commit": "1" * 40,
+            "mapCommit": "2" * 40, "mapDigest": f"sha256 {DIGEST}",
+            "run": {"outcome": "narrowed", "fullRunKind": None, "refusalKind": None,
+                    "declines": None, "mode": None},
+            "map": True, "changeSet": True, "complete": True, "incomplete": [],
+            "counts": {"executed": 9, "passed": 9 - len(failures), "failed": len(failures),
+                       "aborted": 0, "passedOnRetry": 0},
+            "alsoChangedUnlinked": [], "failures": list(failures), **more}
+
+
+class FailingTests(unittest.TestCase):
+    """The summary's section on the failing tests of a pull request."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def section(self, *runs, elsewhere=(), vouched=True, passed=False, recorded="abc1234" + "0" * 33):
+        read = []
+        for index, data in enumerate(runs):
+            path = self.tmp / f"{index}.json"
+            path.write_text(json.dumps(data), encoding="utf-8")
+            read.append((ya.read_last_run(path), vouched))
+        return "\n".join(ya.failures_section(
+            read, elsewhere=lambda run: elsewhere if elsewhere is None else set(elsewhere),
+            base="`main`", default_branch="`main`", recorded=recorded, passed=passed))
+
+    def assertPlaced(self, group, note, text):
+        """The one failure of `text` stands under `group`, its line ending in `note`."""
+        titles = [line for line in text.splitlines() if line.startswith("**")]
+        self.assertEqual(len(titles), 1, text)
+        self.assertIn(f"**{group} (1)**", titles[0])
+        self.assertEqual([line for line in text.splitlines() if line.startswith("- ")],
+                         [f"- `ATest.works()`{note}"])
+
+    def test_the_whole_section(self):
+        text = self.section(last_run(
+            failure(jupiter_id("RouterTest", "routesHome()"), "coverage", own=[ROUTER]),
+            failure(jupiter_id("ClockTest", "ticks()"), before="FAILED"),
+            failure(jupiter_id("MailTest", "sends()"), "shared-jvm"),
+            failure(jupiter_id("NewTest"), "not-in-map", None),
+            alsoChangedUnlinked=["app/src/main/resources/application.yml"]))
+        self.assertEqual(text, """\
+#### 4 tests failed
+
+**Linked to this pull request (1)**
+
+- `RouterTest.routesHome()` ran `dev.demo.Router`
+
+**Failing before (1)**, in the map `main` saved at `abc1234`
+
+Also changed, and yoriwake cannot link it to tests: `app/src/main/resources/application.yml`.
+
+- `ClockTest.ticks()`
+
+**No link found (1)**
+
+- `MailTest.sends()`: it ran in a test JVM after something that changed was loaded or read
+
+This can be a flaky test, or a link yoriwake cannot see: this pull request can still be the cause. \
+Measured on yoriwake 0.11.0 over open source projects, 54 of 4,050 failures that an edit of one \
+class caused had no link. That is not the \
+chance that a failure listed here is unrelated.
+
+**Not placed (1)**
+
+- `NewTest.works()`: new, or renamed
+""")
+
+    def test_an_earlier_outcome_that_is_no_failure_places_nothing_before(self):
+        for before in ("SUCCESSFUL", "SKIPPED", "ABORTED", "UNKNOWN", None):
+            self.assertPlaced("No link found", "",
+                              self.section(last_run(failure(jupiter_id("ATest"), before=before))))
+
+    def test_flaky_at_the_recording_is_failing_before(self):
+        self.assertPlaced("Failing before", ": flaky then",
+                          self.section(last_run(failure(jupiter_id("ATest"), before="FLAKY"))))
+
+    def test_a_linked_test_that_failed_before_is_linked_with_its_earlier_state(self):
+        text = self.section(last_run(failure(jupiter_id("ATest"), "coverage", "FAILED", [ROUTER])))
+        self.assertPlaced("Linked to this pull request", " ran `dev.demo.Router`; it already failed "
+                          "when the map was recorded", text)
+
+    def test_another_test_of_the_class_links_it(self):
+        text = self.section(last_run(failure(jupiter_id("ATest"), "class", of_class=[ROUTER])))
+        self.assertPlaced("Linked to this pull request",
+                          ": another test of its class ran `dev.demo.Router`", text)
+
+    def test_a_class_only_the_base_branch_changed_is_no_link(self):
+        run = last_run(failure(jupiter_id("ATest"), "coverage", own=[BASES]))
+        self.assertPlaced("No link found", ": it ran `dev.demo.Base`, which `main` changed and this pull request did not",
+                          self.section(run, elsewhere=[BASES["file"]]))
+        both = last_run(failure(jupiter_id("ATest"), "coverage", own=[BASES], of_class=[BASES, ROUTER]))
+        self.assertPlaced("Linked to this pull request",
+                          ": another test of its class ran `dev.demo.Router`",
+                          self.section(both, elsewhere=[BASES["file"]]))
+
+    def test_a_class_whose_file_or_whose_diff_is_unknown_counts_as_the_pull_requests(self):
+        no_file = last_run(failure(jupiter_id("ATest"), "coverage", own=[{**BASES, "file": None}]))
+        self.assertPlaced("Linked to this pull request", " ran `dev.demo.Base`",
+                          self.section(no_file, elsewhere=[BASES["file"]]))
+        text = self.section(last_run(failure(jupiter_id("ATest"), "coverage", own=[BASES])),
+                            elsewhere=None)
+        self.assertPlaced("Linked to this pull request", " ran `dev.demo.Base`", text)
+        self.assertIn("Changes only `main` made may be among these", text)
+
+    def test_a_cut_list_of_classes_never_clears_the_pull_request(self):
+        run = last_run(failure(jupiter_id("ATest"), "coverage", own=[BASES], changedClassCount=60))
+        self.assertPlaced("Linked to this pull request", " ran 60 changed classes, too many to tell "
+                          "this pull request's from the others",
+                          self.section(run, elsewhere=[BASES["file"]]))
+        self.assertPlaced("Linked to this pull request", " ran `dev.demo.Base` and others",
+                          self.section(run))
+
+    def test_a_declared_dependency_links_it(self):
+        run = last_run(failure(jupiter_id("ATest"), "declares", rules=["declares-changed-path"]))
+        self.assertPlaced("Linked to this pull request",
+                          ": its class declares a dependency on a changed file", self.section(run))
+
+    def test_a_link_the_plugin_could_not_judge_never_reads_as_no_link(self):
+        base = [BASES["file"]]
+        tell = "yoriwake cannot tell whether this change reaches it"
+        why = "the map cannot say which tests one of the changed classes reaches"
+        beside = failure(jupiter_id("ATest"), "class", of_class=[BASES], linkUnjudged="class-not-named")
+        self.assertPlaced("Not placed", ": another test of its class ran `dev.demo.Base`, which `main` changed "
+                          f"and this pull request did not; {tell} too: a changed class reaches it, and which "
+                          "one could not be told", self.section(last_run(beside), elsewhere=base))
+        for link, own, note in (
+                ("shared-jvm", [], f": {tell}: {why}"), ("unknown", [], f": {tell}: {why}"),
+                ("coverage", [BASES], ": it ran `dev.demo.Base`, which `main` changed and this pull request "
+                                      f"did not; {tell} too: {why}")):
+            one = failure(jupiter_id("ATest"), link, own=own, linkUnjudged="changed-class-not-recorded")
+            self.assertPlaced("Not placed", note, self.section(last_run(one), elsewhere=base))
+            self.assertPlaced("Failing before", f": whether this change reaches it could not be checked: {why}",
+                              self.section(last_run({**one, "outcomeAtCapture": "FAILED"}), elsewhere=base))
+        for token in ("a-reason-of-a-later-release", 3, "", "`<b>"):
+            self.assertPlaced("Not placed", f": {tell}", self.section(
+                last_run(failure(jupiter_id("ATest"), linkUnjudged=token))))
+        silent = failure(jupiter_id("ATest"), "shared-jvm")
+        del silent["linkUnjudged"]
+        self.assertPlaced("Not placed", f": {tell}", self.section(last_run(silent)))
+        linked = failure(jupiter_id("ATest"), "coverage", own=[ROUTER], linkUnjudged="change-incomplete")
+        self.assertPlaced("Linked to this pull request", " ran `dev.demo.Router`", self.section(last_run(linked)))
+
+    def test_a_run_of_every_test_that_judged_every_change_says_what_the_base_branch_changed(self):
+        run = {**last_run()["run"], "outcome": "full-run", "fullRunKind": "unmappable-paths"}
+        one = failure(jupiter_id("ATest"), "coverage", own=[BASES], linkUnjudged=None)
+        self.assertPlaced("No link found", ": it ran `dev.demo.Base`, which `main` changed and this pull "
+                          "request did not", self.section(last_run(one, run=run), elsewhere=[BASES["file"]]))
+
+    def test_files_no_test_can_be_linked_to_are_named_once_with_what_failed_before_too(self):
+        run = last_run(failure(jupiter_id("ATest"), before="FLAKY"), failure(jupiter_id("BTest")),
+                       alsoChangedUnlinked=["application.yml"])
+        text = self.section(run)
+        self.assertEqual(text.count("`application.yml`"), 1)
+        self.assertLess(text.index("`application.yml`"), text.index("ATest"))
+        new, linked = failure(jupiter_id("NewTest"), "not-in-map", None), failure(
+            jupiter_id("LTest"), "coverage", own=[ROUTER])
+        files = {"alsoChangedUnlinked": ["application.yml"]}
+        for listed, times in (((*run["failures"], new), 1), ((run["failures"][0], new), 1),
+                              ((run["failures"][1], new), 1), ((new,), 1), ((linked,), 0)):
+            with self.subTest(len(listed)):
+                self.assertEqual(self.section(last_run(*listed, **files)).count("`application.yml`"), times)
+        # The other task's failures say nothing of a file only this one's names.
+        self.assertNotIn("application.yml", self.section(
+            last_run(linked, **files), last_run(run["failures"][1], task=":other")))
+
+    def test_a_file_only_the_base_branch_changed_is_not_named_as_also_changed(self):
+        run = last_run(failure(jupiter_id("ATest")), alsoChangedUnlinked=["application.yml", "a.sql"])
+        self.assertIn("link it to tests: `a.sql`.", self.section(run, elsewhere=["application.yml"]))
+
+    def test_without_a_change_set_only_what_failed_before_is_placed(self):
+        # As on a run the full-run label forced.
+        self.assertPlaced("Failing before", ": this run checked neither where the map comes from nor "
+                          "whether this change reaches it",
+                          self.section(last_run(failure(jupiter_id("ATest"), "no-change-set", "FAILED"))))
+        self.assertPlaced("Not placed", ": this run did not work out what changed",
+                          self.section(last_run(failure(jupiter_id("ATest"), "no-change-set"))))
+        for link in ("unknown", "a-link-of-a-later-release"):
+            self.assertPlaced("Not placed", ": yoriwake cannot tell whether this change reaches it",
+                              self.section(last_run(failure(jupiter_id("ATest"), link))))
+
+    def test_a_map_nobody_vouched_for_places_nothing(self):
+        # A second run in the job reads the map the first one left: this pull request's failures.
+        run = last_run(failure(jupiter_id("ATest"), "coverage", "FAILED", [ROUTER]),
+                       alsoChangedUnlinked=["application.yml"])
+        self.assertNotIn("application.yml", self.section(run, vouched=False))
+        self.assertPlaced("Not placed", ": this run's map is not known to be one the default branch "
+                          "recorded", self.section(run, vouched=False))
+        self.assertPlaced("Not placed", ": this run had no map to compare with", self.section(
+            last_run(failure(jupiter_id("ATest"), "not-in-map", None), map=False, mapDigest=None)))
+
+    def test_a_pass_on_a_retry_is_counted_and_not_listed(self):
+        retried = failure(jupiter_id("FlakyTest"), passedOnRetry=True)
+        text = self.section(last_run(retried, failure(jupiter_id("ATest"))))
+        self.assertIn("#### 1 test failed\n", text)
+        self.assertNotIn("FlakyTest", text)
+        self.assertIn("1 more test failed, then passed on a retry.", text)
+        self.assertEqual(self.section(last_run(retried), passed=True),
+                         "1 test failed, then passed on a retry.\n")
+
+    def test_an_incomplete_list_says_so_first_and_still_sorts(self):
+        run = last_run(failure(jupiter_id("ATest"), "coverage", own=[ROUTER], outcome="DID_NOT_FINISH"),
+                       complete=False, incomplete=[
+                           {"kind": "jvm-did-not-finish", "detail": None},
+                           {"kind": "reported-class-missing", "detail": "dev.demo.LostTest"},
+                           {"kind": "<b>new</b>", "detail": "x"}])
+        lines = self.section(run).splitlines()
+        self.assertEqual(lines[0], "#### At least 1 test failed")
+        self.assertEqual(lines[2], "This list may be incomplete: a test JVM ended before its tests did; "
+                         "the build tool's report names failed classes that are not listed here "
+                         "(`dev.demo.LostTest`); for a reason this action does not know.")
+        self.assertIn("- `ATest.works()`, which did not finish, ran `dev.demo.Router`", lines)
+
+    def test_an_empty_incomplete_list_is_told_where_it_can_hide_a_failure(self):
+        plain = last_run(complete=False, incomplete=[{"kind": "runner-not-journaled", "detail": "JUnit4"}])
+        self.assertIn("#### No failing test is listed", self.section(plain))
+        self.assertEqual(self.section(plain, passed=True), "")
+        lost = last_run(complete=False, incomplete=[{"kind": "jvm-did-not-finish", "detail": None}])
+        self.assertIn("may be incomplete", self.section(lost, passed=True))
+        self.assertIn("no reason is given", self.section(last_run(complete=False)))
+
+    def test_nothing_failed_nothing_said(self):
+        self.assertEqual(self.section(last_run()), "")
+
+    def test_invocations_of_one_test_are_one_line(self):
+        template = f"{JUPITER}/[class:dev.demo.ATest]/[test-template:doubles(int, java.lang.String)]"
+        text = self.section(last_run(*(
+            failure(f"{template}/[test-template-invocation:#{n}]") for n in range(1, 301))))
+        self.assertIn("#### 300 tests failed", text)
+        self.assertEqual([line for line in text.splitlines() if line.startswith("- ")],
+                         ["- `ATest.doubles(int, java.lang.String)` (300 failures)"])
+
+    def test_a_failed_set_up_is_named_by_its_class(self):
+        text = self.section(last_run(failure(f"{JUPITER}/[class:dev.demo.ATest]", "coverage",
+                                             own=[ROUTER], type="container")))
+        self.assertIn("#### 1 failure\n", text)
+        self.assertIn("- `ATest` (its set-up, or the class as a whole) ran `dev.demo.Router`", text)
+
+    def test_names_of_every_engine(self):
+        for given, shown in (
+                (f"{JUPITER}/[class:dev.demo.ATest]/[nested-class:Inner]/[method:a%5B%5D()]", "ATest.Inner.a[]()"),
+                ("[engine:junit-vintage]/[runner:dev.demo.SumTest]/[test:adds(dev.demo.SumTest)]", "SumTest.adds"),
+                ("[engine:spock]/[spec:dev.demo.MailSpec]/[feature:$spock_feature_0_0]/[iteration:1]",
+                 "MailSpec.$spock_feature_0_0"),
+                ("[engine:junit-platform-suite]/[suite:dev.All]/[engine:junit-jupiter]/[class:dev.demo.ATest]"
+                 "/[method:a()]", "ATest.a()"),
+                ("[engine:cucumber]/[feature:classpath%3Aa.feature]/[scenario:3]", "classpath:a.feature > 3"),
+                ("no id at all", "no id at all"), ("", "?")):
+            text = self.section(last_run(failure(given)))
+            self.assertIn(f"- `{shown}`", text.splitlines())
+
+    def test_classes_of_one_simple_name_are_told_apart(self):
+        text = self.section(last_run(failure(jupiter_id("ATest")),
+                                     failure(jupiter_id("ATest").replace("dev.demo", "dev.other"))))
+        self.assertIn("- `dev.demo.ATest.works()`\n- `dev.other.ATest.works()`", text)
+
+    def test_two_tasks_are_named_and_one_is_not(self):
+        text = self.section(last_run(failure(jupiter_id("ATest"))),
+                            last_run(failure(jupiter_id("ATest")), task=":app:check"))
+        self.assertIn("#### 2 tests failed", text)
+        self.assertIn("- `ATest.works()` in `:test`\n- `ATest.works()` in `:app:check`", text)
+
+    HOSTILE = (
+        "a`b", "``` x", "</code><img src=x>", "[a](https://evil.example)", "@someone", "#1",
+        "https://evil.example", "a\n# Heading", "a\r\n\r\n<script>", "a\u2028# b", "a\u0085# b",
+        "a\u202egnp.exe", "a\u200bb", "x\x1b[31m", "::error::x", "$`x`$", "|", "\\", " ", "`" * 500,
+        "\ud800", "</details>", "<!--", "%60%0A# x",
+    )
+
+    def test_nothing_a_file_holds_leaves_its_code_span(self):
+        """Every place a pull request's text reaches: once the spans are taken out, the section is
+        the one a harmless text gives."""
+        def section(text):
+            quoted = urllib.parse.quote(text.encode("utf-8", "surrogatepass"))
+            changed = {"name": text, "file": None}
+            runs = [last_run(
+                failure(f"{JUPITER}/[class:{text}]/[method:{quoted}]", "coverage", own=[changed], throwable=text),
+                failure(text), failure(text + "z", "class", of_class=[changed] * 5, before="FAILED"),
+                task=task, complete=False, alsoChangedUnlinked=[text],
+                incomplete=[{"kind": "reported-class-missing", "detail": text}, {"kind": text, "detail": text}])
+                for task in (text, "other")]
+            out = self.section(*runs)
+            self.assertEqual(out.count("`") % 2, 0)
+            self.assertTrue(all(line.count("`") % 2 == 0 for line in out.split("\n")))
+            self.assertNotRegex(out, "[\x00-\x09\x0b-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e]")
+            return [re.sub("`[^`\n]+`", "SPAN", line) for line in out.split("\n")]
+
+        for text in self.HOSTILE:
+            with self.subTest(text):
+                self.assertEqual(section(text), section("harmless"))
+
+    def test_other_scripts_are_printed_as_they_are(self):
+        self.assertIn("- `ATest.加算する()`", self.section(last_run(failure(jupiter_id("ATest", "加算する()")))))
+        self.assertIn("- `ATest.party🎉()`", self.section(last_run(failure(jupiter_id("ATest", "party🎉()")))))
+
+    def test_a_long_name_is_cut(self):
+        text = self.section(last_run(failure(jupiter_id("ATest", "x" * 10_000))))
+        self.assertLess(max(map(len, text.splitlines())), 500)
+
+    def test_eight_thousand_long_failures_fit_and_are_counted(self):
+        kinds = (("coverage", "SUCCESSFUL", [{"name": "界" * 300, "file": None}] * 3), ("none", "FAILED", []),
+                 ("none", "SUCCESSFUL", []), ("not-in-map", None, []))
+        text = self.section(last_run(*(
+            failure(jupiter_id("ATest", "界" * 180 + str(n)), link, before, own)
+            for link, before, own in kinds for n in range(2_000))))
+        self.assertLess(len(text.encode("utf-8")), 700 << 10)
+        self.assertIn("#### 8000 tests failed", text)
+        self.assertEqual(text.count("(2000)**"), 4)
+        self.assertEqual(text.count("more failures not shown: this summary has a size limit."), 4)
+        self.assertEqual(text.count("<details>"), text.count("</details>"))
+        for shown in re.findall(r"<summary>(\d+) more lines</summary>\n\n((?:- .*\n)+)\n</details>", text):
+            self.assertEqual(int(shown[0]), shown[1].count("\n"))
+
+    def test_many_failures_over_many_changed_files_are_sorted_in_no_time(self):
+        started = time.monotonic()
+        self.section(last_run(*(failure(jupiter_id("ATest", f"t{n}()")) for n in range(20_000)),
+                              alsoChangedUnlinked=[f"{n}.yml" for n in range(20_000)]))
+        self.assertLess(time.monotonic() - started, 30)
+
+    def test_ten_lines_are_open_and_the_rest_folded(self):
+        def folded(count):
+            return self.section(last_run(*(failure(jupiter_id("ATest", f"t{n}()")) for n in range(count))))
+        self.assertNotIn("<details>", folded(10))
+        text = folded(12)
+        self.assertIn("- `ATest.t9()`\n\n<details><summary>2 more lines</summary>\n\n- `ATest.t10()`\n"
+                      "- `ATest.t11()`\n\n</details>\n", text)
+
+    def test_a_file_that_is_not_the_plugins_is_an_error_that_quotes_nothing(self):
+        path = self.tmp / "last-run.json"
+        for content in ("{ not `json`", "[]", "{}", json.dumps(last_run(version=2)), json.dumps(last_run("x")),
+                        json.dumps(last_run({"id": 3})), b"\xff\xfe"):
+            path.write_bytes(content if isinstance(content, bytes) else content.encode())
+            with self.assertRaises(ValueError) as raised:
+                ya.read_last_run(path)
+            self.assertRegex(str(raised.exception), r"^[a-zA-Z ]+$")
+
+    def test_a_file_too_large_to_read_is_an_error(self):
+        path = self.tmp / "last-run.json"
+        path.write_text(json.dumps(last_run()))
+        limit, ya.MAX_LAST_RUN_BYTES = ya.MAX_LAST_RUN_BYTES, 10
+        try:
+            with self.assertRaisesRegex(ValueError, "too large"):
+                ya.read_last_run(path)
+        finally:
+            ya.MAX_LAST_RUN_BYTES = limit
+
+    def test_fields_of_another_type_are_read_as_absent(self):
+        odd = {"id": jupiter_id("ATest"), "changedClasses": [3, {"name": 4}], "classChangedClasses": "x",
+               "changedClassCount": True, "rules": [1], "link": [], "outcomeAtCapture": {}}
+        text = self.section(last_run(odd, incomplete=[1, {}], alsoChangedUnlinked=[None], task=None, run=3))
+        self.assertPlaced("Linked to this pull request", " ran `?`", text)
+
+
+class FailingTestsStep(unittest.TestCase):
+    """The summary step over a pull request's checkout, with files the plugin wrote."""
+
+    run_helper, payload, outputs = CommandLine.run_helper, CommandLine.payload, CommandLine.outputs
+    setUp, tearDown = CommandLine.setUp, CommandLine.tearDown
+
+    MAP = "test-7f007aca"
+
+    def checkout(self):
+        """main recorded at its first commit, then moved on; the pull request branches from there.
+        The files have the paths the fixture's build changed them under."""
+        repo = self.tmp / "repo"
+        repo.mkdir()
+        git(repo, "init", "-q", "-b", "main")
+        git(repo, "config", "user.name", "t")
+        git(repo, "config", "user.email", "t@example.com")
+
+        def commit(**files):
+            for name, text in files.items():
+                path = repo / "fixture" / "src" / "main" / "java" / "dev" / "demo" / f"{name}.java"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+            git(repo, "add", "-A")
+            git(repo, "commit", "-qm", "c")
+            return git(repo, "rev-parse", "HEAD")
+
+        self.recorded = commit(Alpha="1", Beta="1", Delta="1")
+        commit(Beta="2", Delta="2")
+        git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        commit(Alpha="2", Delta="3")
+        return repo
+
+    def summary(self, data, repo=None, trusted=DIGEST, task_dir=MAP, **env):
+        maps = self.tmp / "maps"
+        shutil.rmtree(maps, ignore_errors=True)
+        place(maps, self.MAP, {})
+        if data is not None:
+            place(maps, f"{self.MAP}/raw",
+                  {"last-run.json": data if isinstance(data, str) else json.dumps(data)})
+        trusted_list = self.state / "trusted.tsv"
+        trusted_list.write_text(f"{task_dir}\t{trusted}\n" if trusted else "")
+        out = self.tmp / "summary.md"
+        out.write_text("")
+        result = self.run_helper("summary", {
+            "GITHUB_EVENT_NAME": "pull_request",
+            "GITHUB_EVENT_PATH": self.payload({**pull_request(), "repository": {"default_branch": "main"}}),
+            "GITHUB_STEP_SUMMARY": str(out),
+            "YORIWAKE_MAP_DIR": str(maps),
+            "YORIWAKE_STARTED": str(int(time.time()) - 60),
+            "YORIWAKE_TRUSTED_LIST": str(trusted_list),
+            "YORIWAKE_MATCHED_KEY": f"yoriwake-Linux-ci-test--map7-{'c' * 40}",
+            "YORIWAKE_BUILD_OUTCOME": "failure",
+            "YORIWAKE_KIND": "select",
+            "YORIWAKE_FLAGS": f"-Pyoriwake.select -Pyoriwake.trustedMaps={trusted_list}",
+            **env,
+        }, cwd=repo)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.state / "summary.md").read_text(encoding="utf-8"),
+                         out.read_text(encoding="utf-8"))
+        self.assertEqual(result.stdout, "")
+        return out.read_text(encoding="utf-8")
+
+    def classes(self, *names):
+        return [{"name": f"dev.demo.{name}", "file": f"fixture/src/main/java/dev/demo/{name}.java"}
+                for name in names]
+
+    def test_the_pull_request_s_changes_are_told_from_the_base_branch_s(self):
+        repo = self.checkout()
+        text = self.summary(last_run(
+            failure(jupiter_id("AlphaTest"), "coverage", own=self.classes("Alpha")),
+            failure(jupiter_id("BetaTest"), "coverage", own=self.classes("Beta")),
+            failure(jupiter_id("DeltaTest"), "coverage", own=self.classes("Delta")),
+            mapCommit=self.recorded), repo)
+        self.assertTrue(text.startswith("### yoriwake\n\n#### 3 tests failed\n"), text)
+        self.assertIn("**Linked to this pull request (2)**\n\n- `AlphaTest.works()` ran `dev.demo.Alpha`\n"
+                      "- `DeltaTest.works()` ran `dev.demo.Delta`\n", text)
+        self.assertIn("- `BetaTest.works()`: it ran `dev.demo.Beta`, which `main` changed and this pull request did not", text)
+        self.assertNotIn("git did not tell", text)
+        self.assertIn("| Task |", text)
+
+    def test_what_the_plugin_wrote_on_gradle_and_on_maven_reads_the_same(self):
+        """Real runs of the fixture: main broke Beta after its map, the pull request breaks Alpha."""
+        repo = self.checkout()
+        texts = []
+        for tool in ("gradle", "maven"):
+            data = json.loads((FIXTURES / "last-run" / f"{tool}.json").read_text(encoding="utf-8"))
+            digest = data["mapDigest"].split()[1]
+            texts.append(self.summary({**data, "mapCommit": self.recorded}, repo, trusted=digest))
+        self.assertEqual(texts[0], texts[1])
+        self.assertIn("""\
+#### 4 tests failed
+
+**Linked to this pull request (2)**
+
+- `AlphaTest.doubles()` ran `dev.demo.Alpha`
+- `AlphaTest.doublesAgain()` ran `dev.demo.Alpha`
+
+**No link found (2)**
+
+Also changed, and yoriwake cannot link it to tests: `fixture/src/main/resources/application.yml`.
+
+- `BetaTest.doubles()`: it ran `dev.demo.Beta`, which `main` changed and this pull request did not; \
+it ran in a test JVM after something that changed was loaded or read
+""", texts[0])
+
+    def test_a_file_the_job_itself_changed_is_not_said_to_be_the_base_branch_s(self):
+        repo = self.checkout()
+        text = self.summary(last_run(failure(jupiter_id("GammaTest"), "coverage", own=self.classes("Gamma")),
+                                     mapCommit=self.recorded), repo)
+        self.assertIn("**Linked to this pull request (1)**", text)
+
+    def test_a_commit_git_does_not_know_or_that_reads_as_an_option_blames_the_pull_request(self):
+        repo = self.checkout()
+        for commit in ("d" * 40, "--output=owned", None):
+            text = self.summary(last_run(failure(jupiter_id("BetaTest"), "coverage", own=self.classes("Beta")),
+                                         mapCommit=commit), repo)
+            self.assertIn("**Linked to this pull request (1)**", text)
+            self.assertIn("git did not tell them apart", text)
+        self.assertEqual(list(repo.rglob("owned")), [])
+
+    def test_only_a_map_the_plugin_held_against_the_list_says_what_failed_before(self):
+        data = last_run(failure(jupiter_id("ATest"), before="FAILED"))
+        said = "**Failing before (1)**, in the map `main` saved at `ccccccc`"
+        self.assertIn(said, self.summary(data))
+        self.assertIn(said, self.summary(data, YORIWAKE_FLAGS="-Dyoriwake.observe -Dyoriwake.trustedMaps=x"))
+        notes = data["run"]
+        for changed, env in (
+                ({}, {"trusted": "cd" * 32}), ({}, {"trusted": ""}), ({}, {"task_dir": "other-7f007aca"}),
+                ({"mapDigest": None}, {}), ({"mapDigest": DIGEST}, {}),
+                # A recording run is passed no list, so its map's digest is that file's own word.
+                ({}, {"YORIWAKE_FLAGS": "-Pyoriwake.select=false -Pyoriwake.observe=false"}),
+                ({"run": {**notes, "refusalKind": "map-untrusted"}}, {}),
+                # As the plugin leaves it once it has cleared such a map.
+                ({"run": {**notes, "refusalKind": "map-untrusted"}, "map": False, "mapDigest": None}, {}),
+                ({"run": {**notes, "refusalKind": "map-unverified"}}, {}),
+                # Refused before the plugin came to check the map.
+                ({"changeSet": False}, {})):
+            text = self.summary({**data, **changed}, **env)
+            self.assertIn("- `ATest.works()`: this run's map is not known", text, (changed, env))
+            self.assertNotIn("Failing before", text)
+
+    def test_a_run_the_label_forced_says_what_failed_before_and_what_it_did_not_check(self):
+        text = self.summary(
+            last_run(failure(jupiter_id("ATest"), "no-change-set", "FAILED"), changeSet=False),
+            YORIWAKE_FLAGS="-Pyoriwake.select -Pyoriwake.trustedMaps=x -Pyoriwake.fullRun")
+        self.assertIn("**Failing before (1)**", text)
+        self.assertIn("checked neither where the map comes from nor whether this change reaches it", text)
+
+    def test_a_pull_request_behind_the_map_is_not_blamed_for_what_the_base_branch_changed(self):
+        repo = self.checkout()
+        newest = git(repo, "rev-parse", "origin/main")
+        git(repo, "checkout", "-q", "-b", "behind", self.recorded)
+        text = self.summary(last_run(failure(jupiter_id("BetaTest"), "coverage", own=self.classes("Beta")),
+                                     mapCommit=newest), repo)
+        self.assertIn("- `BetaTest.works()`: it ran `dev.demo.Beta`, which `main` changed and this pull "
+                      "request did not", text)
+
+    def test_a_merge_commit_in_a_shallow_clone_is_read_as_the_pull_request(self):
+        origin = self.checkout()
+        git(origin, "checkout", "-q", "-b", "pr")
+        git(origin, "checkout", "-q", "-B", "main", "origin/main")
+        git(origin, "merge", "-q", "--no-ff", "-m", "merge", "pr")
+        git(origin, "update-ref", "refs/pull/1/merge", "HEAD")
+        git(origin, "reset", "-q", "--keep", "HEAD~1")
+        ws = self.tmp / "ws"
+        ws.mkdir()
+        git(ws, "init", "-q")
+        git(ws, "remote", "add", "origin", origin.as_uri())
+        git(ws, "fetch", "-q", "--depth=1", "origin", "refs/pull/1/merge")
+        git(ws, "checkout", "-q", "FETCH_HEAD")
+        history = ya.deepen("main", write_map(ws, self.recorded), ws)
+        self.assertTrue(history.ready, history.notes)
+        text = self.summary(last_run(
+            failure(jupiter_id("AlphaTest"), "coverage", own=self.classes("Alpha")),
+            failure(jupiter_id("BetaTest"), "coverage", own=self.classes("Beta")),
+            mapCommit=self.recorded), ws)
+        self.assertIn("**Linked to this pull request (1)**\n\n- `AlphaTest.works()` ran `dev.demo.Alpha`", text)
+        self.assertIn("**No link found (1)**\n\n- `BetaTest.works()`", text)
+
+    def test_only_a_pull_request_s_summary_has_the_section(self):
+        data = last_run(failure(jupiter_id("ATest")))
+        self.assertIn("ATest", self.summary(data))
+        for name in ("push", "schedule", "pull_request_target"):
+            self.assertNotIn("ATest", self.summary(data, GITHUB_EVENT_NAME=name))
+
+    def test_a_run_without_the_file_or_without_a_failure_reads_as_before(self):
+        plain = self.summary(None, GITHUB_EVENT_NAME="push")
+        self.assertIn("| `test` |", plain)
+        self.assertEqual(self.summary(None), plain)
+        self.assertEqual(self.summary(last_run()), plain)
+
+    def test_a_section_larger_than_a_summary_can_hold_is_one_line(self):
+        big = last_run(complete=False, task="x", incomplete=[
+            {"kind": "reported-class-missing", "detail": "\U0001f389" * 300}] * 5)
+        maps = self.tmp / "many"
+        for n in range(300):
+            place(maps, f"t{n}-7f007aca/raw", {"last-run.json": json.dumps({**big, "task": f":t{n}"})})
+        text = self.summary(None, YORIWAKE_MAP_DIR=str(maps))
+        self.assertIn("The failing tests are not listed: they take more than a summary can hold.", text)
+        self.assertLess(len(text.encode("utf-8")), 100_000)
+        self.assertIn("| `t0` |", text)
+
+    def test_a_copy_that_cannot_be_kept_loses_neither_the_summary_nor_the_outputs(self):
+        out = self.tmp / "out.md"
+        result = self.run_helper("summary", {
+            "GITHUB_STEP_SUMMARY": str(out), "YORIWAKE_STATE": str(self.tmp / "gone"),
+            "YORIWAKE_MAP_DIR": str(self.tmp / "maps")})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("### yoriwake", out.read_text())
+        self.assertEqual(self.outputs()["observations"], "false")
+
+    def test_an_error_while_sorting_leaves_the_rest_of_the_summary(self):
+        # A repository whose default branch is no text stops the section, not the table.
+        text = self.summary(last_run(failure(jupiter_id("ATest"))),
+                            GITHUB_EVENT_PATH=self.payload({**pull_request(), "repository": 3}, "odd.json"))
+        self.assertIn("The failing tests could not be sorted (AttributeError).", text)
+        self.assertIn("| Task |", text)
+
+    def test_a_file_of_an_earlier_run_is_not_read(self):
+        text = self.summary(last_run(failure(jupiter_id("ATest"))), YORIWAKE_STARTED=str(int(time.time()) + 60))
+        self.assertNotIn("ATest", text)
+
+    def test_an_unreadable_file_is_one_line_and_the_table_stays(self):
+        for content in ("{ not json", "[" * 200_000):
+            text = self.summary(content)
+            self.assertIn("The failing tests of `test` could not be read:", text)
+            self.assertIn("| Task |", text)
+
+    def test_no_message_and_no_token_reaches_the_summary(self):
+        text = self.summary(last_run(failure(jupiter_id("ATest"), message="hunter2", throwable="hunter2")),
+                            YORIWAKE_TOKEN="hunter2")
+        self.assertNotIn("hunter2", text)
+        self.assertNotIn("TOKEN", "\n".join(action_step("summary")))
+
+    def test_the_step_takes_the_list_only_from_a_lookup_that_finished(self):
+        self.assertIn("        YORIWAKE_TRUSTED_LIST: ${{ steps.trusted.outcome == 'success' "
+                      "&& steps.setup.outputs.trusted-list || '' }}", action_step("summary"))
+
+    def test_the_clear_step_removes_an_earlier_run_s_file(self):
+        if not BASH:
+            self.skipTest("bash is not installed")
+        maps = self.tmp / "maps"
+        place(maps, f"{self.MAP}/raw", {"last-run.json": "{}", "r1.tsv": "kept"})
+        subprocess.run([BASH, "-e", "-c", step_script("clear")], check=True,
+                       env={**BASE_ENV, "MAP_DIR": maps.as_posix(), "MAP_RESTORED": "true"})
+        self.assertEqual([path.name for path in (maps / self.MAP / "raw").iterdir()], ["r1.tsv"])
+
+
 if __name__ == "__main__":
     unittest.main()

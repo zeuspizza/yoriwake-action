@@ -205,7 +205,7 @@ runs:
           # selection.tsv only from the run that writes it: the cache path list does not stop an
           # entry from carrying one.
           rm -f "$MAP_DIR"/*/decisions.tsv "$MAP_DIR"/*/decisions.tsv.*.part "$MAP_DIR"/*/observation.json \
-            "$MAP_DIR"/*/selection.tsv
+            "$MAP_DIR"/*/selection.tsv "$MAP_DIR"/*/raw/last-run.json
         fi
 
     - id: deepen
@@ -376,6 +376,10 @@ runs:
         YORIWAKE_STARTED: ${{ steps.setup.outputs.started }}
         YORIWAKE_KIND: ${{ steps.build.outputs.kind || (steps.flags.outcome == 'success' && steps.flags.outputs.kind || '') }}
         YORIWAKE_FLAGS: ${{ steps.build.outputs.flags || (steps.flags.outcome == 'success' && steps.flags.outputs.flags || '') }}
+        YORIWAKE_TRUSTED_LIST: ${{ steps.trusted.outcome == 'success' && steps.setup.outputs.trusted-list || '' }}
+        YORIWAKE_MATCHED_KEY: ${{ steps.restore.outcome == 'success' && steps.restore.outputs.cache-matched-key || '' }}
+        YORIWAKE_DEFAULT_BRANCH: ${{ inputs.default-branch }}
+        YORIWAKE_BUILD_OUTCOME: ${{ steps.build.outcome }}
       run: '"$PYTHON" "$GITHUB_ACTION_PATH/scripts/yoriwake_action.py" summary'
 
     - if: ${{ !cancelled() && steps.summary.outputs.observations == 'true' }}

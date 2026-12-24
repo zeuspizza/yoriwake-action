@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "task": ":test",
+  "kind": "select",
+  "commit": "f463beaa829b4015f2579943589accd93ad091b8",
+  "mapCommit": "0681e735eea2efb9585da38b5907506951f21fd0",
+  "mapDigest": "sha256 865a3663767c08a0e0203720b260d2895b8bc3c79bde08cbb6d68cbcfb5e820f",
+  "run": { "outcome": "full-run", "fullRunKind": "unmappable-paths", "refusalKind": null, "declines": null, "mode": null },
+  "map": true,
+  "changeSet": true,
+  "complete": true,
+  "incomplete": [],
+  "counts": { "executed": 11, "passed": 7, "failed": 4, "aborted": 0, "passedOnRetry": 0 },
+  "alsoChangedUnlinked": ["fixture/src/main/resources/application.yml"],
+  "failures": [
+    { "id": "[engine:junit-jupiter]/[class:dev.demo.AlphaTest]/[method:doubles()]", "type": "test", "outcome": "FAILED", "passedOnRetry": false, "throwable": "org.opentest4j.AssertionFailedError", "inMap": true, "outcomeAtCapture": "SUCCESSFUL", "link": "coverage", "linkUnjudged": null, "changedClasses": [{ "name": "dev.demo.Alpha", "file": "fixture/src/main/java/dev/demo/Alpha.java" }], "changedClassCount": 1, "classChangedClasses": [{ "name": "dev.demo.Alpha", "file": "fixture/src/main/java/dev/demo/Alpha.java" }], "classChangedClassCount": 1, "rules": ["reaches-change", "shares-jvm-changed-class"] },
+    { "id": "[engine:junit-jupiter]/[class:dev.demo.AlphaTest]/[method:doublesAgain()]", "type": "test", "outcome": "FAILED", "passedOnRetry": false, "throwable": "org.opentest4j.AssertionFailedError", "inMap": true, "outcomeAtCapture": "SUCCESSFUL", "link": "coverage", "linkUnjudged": null, "changedClasses": [{ "name": "dev.demo.Alpha", "file": "fixture/src/main/java/dev/demo/Alpha.java" }], "changedClassCount": 1, "classChangedClasses": [{ "name": "dev.demo.Alpha", "file": "fixture/src/main/java/dev/demo/Alpha.java" }], "classChangedClassCount": 1, "rules": ["reaches-change", "shares-jvm-changed-class"] },
+    { "id": "[engine:junit-jupiter]/[class:dev.demo.BetaTest]/[method:doubles()]", "type": "test", "outcome": "FAILED", "passedOnRetry": false, "throwable": "org.opentest4j.AssertionFailedError", "inMap": true, "outcomeAtCapture": "SUCCESSFUL", "link": "coverage", "linkUnjudged": null, "changedClasses": [{ "name": "dev.demo.Beta", "file": "fixture/src/main/java/dev/demo/Beta.java" }], "changedClassCount": 1, "classChangedClasses": [{ "name": "dev.demo.Beta", "file": "fixture/src/main/java/dev/demo/Beta.java" }], "classChangedClassCount": 1, "rules": ["reaches-change", "shares-jvm-changed-class"] },
+    { "id": "[engine:junit-jupiter]/[class:dev.demo.BetaTest]/[method:doublesAgain()]", "type": "test", "outcome": "FAILED", "passedOnRetry": false, "throwable": "org.opentest4j.AssertionFailedError", "inMap": true, "outcomeAtCapture": "SUCCESSFUL", "link": "coverage", "linkUnjudged": null, "changedClasses": [{ "name": "dev.demo.Beta", "file": "fixture/src/main/java/dev/demo/Beta.java" }], "changedClassCount": 1, "classChangedClasses": [{ "name": "dev.demo.Beta", "file": "fixture/src/main/java/dev/demo/Beta.java" }], "classChangedClassCount": 1, "rules": ["reaches-change", "shares-jvm-changed-class"] }
+  ]
+}

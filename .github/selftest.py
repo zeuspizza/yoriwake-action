@@ -11,6 +11,7 @@
     python3 .github/selftest.py entry --raw present|absent
     python3 .github/selftest.py check --outcome failure --kind select --ran selected ...
     python3 .github/selftest.py check ... --warning "actions: read"
+    python3 .github/selftest.py check ... --linked
 
 The fixture builds with Gradle, or with Maven when SELFTEST_TOOL is `maven`: the same sources and
 tests, read from that tool's test results and map directory.
@@ -29,7 +30,9 @@ request runs on the JDK main's entry was recorded on; another map format exits 3
 `entry` asserts over the map directory: after the action, a task's `raw/` records are still there
 for the job's later steps; restored from the entry the action saved, none are, and the maps are.
 `check` asserts over what the fixture's tests did, from the test results and the plugin's
-decision records: log lines say what the build believed, these files say what it did.
+decision records: log lines say what the build believed, these files say what it did. With
+`--linked` it also reads the job summary, which must link both broken tests to `Alpha`; a fixture on a plugin
+release before 0.13.0, which writes no `last-run.json`, leaves nothing to check.
 """
 
 import argparse
@@ -242,6 +245,35 @@ def decision_notes():
     return notes
 
 
+def applied_plugin():
+    """The plugin release the fixture names, or None for one the workflow built from source."""
+    if os.environ.get("BUILT_PLUGIN") == "true":
+        return None
+    path, version = {"gradle": ("settings.gradle.kts", r'getOrElse\("(\d+)\.(\d+)\.'),
+                     "maven": ("pom.xml", r"<yoriwake\.version>(\d+)\.(\d+)\.")}[TOOL]
+    with open(f"{FIXTURE}/{path}", encoding="utf-8") as handle:
+        return tuple(int(part) for part in re.search(version, handle.read()).groups())
+
+
+def linked():
+    """What the newest job summary fails to say of the two broken tests."""
+    if not glob.glob(f"{MAPS}/*/raw/last-run.json"):
+        plugin = applied_plugin()
+        if plugin is None or plugin >= (0, 13):
+            return ["the plugin wrote no last-run.json"]
+        print("no last-run.json, which plugin releases before 0.13.0 do not write: not checked")
+        return []
+    paths = glob.glob(os.path.join(os.environ.get("RUNNER_TEMP", ""), "yoriwake-action", "*", "summary.md"))
+    text = ""
+    if paths:
+        with open(max(paths, key=os.path.getmtime), encoding="utf-8") as handle:
+            text = handle.read()
+    wanted = ["**Linked to this pull request (2)**", *(
+        f"- `{test.partition('dev.demo.')[2]}()` ran `dev.demo.Alpha`" for test in sorted(BROKEN))]
+    lines = text.splitlines()
+    return [f"the job summary has no line {line!r}: {text!r}" for line in wanted if line not in lines]
+
+
 def check(args):
     problems = []
 
@@ -308,6 +340,9 @@ def check(args):
         if args.warning not in written:
             problems.append(f"no warning of the action says {args.warning!r}: {written!r}")
 
+    if args.linked:
+        problems += linked()
+
     print(f"ran {len(ran)}, failed {sorted(failed)}")
     for problem in problems:
         print(f"FAIL: {problem}", file=sys.stderr)
@@ -372,6 +407,7 @@ def main():
     assertion.add_argument("--decline")
     assertion.add_argument("--observed", action="store_true")
     assertion.add_argument("--warning")
+    assertion.add_argument("--linked", action="store_true")
     args = parser.parse_args()
     if args.command == "mirror":
         home = os.path.expanduser("~")
