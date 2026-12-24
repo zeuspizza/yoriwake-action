@@ -31,6 +31,8 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -553,10 +555,409 @@ def fresh(path: Path, since: float | None) -> bool:
         return False
 
 
-def summarise(map_dir, since, commit, kind, flags, warnings, stage_dir):
-    """The job summary's markdown, and the observation reports staged for upload."""
+# --- the failing tests ---------------------------------------------------------------------------
+
+LAST_RUN_VERSION = 1
+MAX_LAST_RUN_BYTES = 64 << 20
+# GitHub drops a step's whole summary over 1 MiB. Each group lists tests up to its share.
+GROUP_BYTES = 150 << 10
+SECTION_BYTES = 700 << 10
+SHOWN = 10
+NAMES_SHOWN = 3
+FILES_SHOWN = 5
+NAME_LENGTH = 200
+# Of the failures a changed class caused, those the rule below finds no link for: counted over
+# generated edits of one class each. The README names the figure too.
+UNLINKED_CAUSED, CAUSED, MEASURED_ON = 54, 4050, "0.11.0"
+
+LINKED, BEFORE, NO_LINK, NOT_PLACED = "linked", "before", "no-link", "not-placed"
+GROUPS = (LINKED, BEFORE, NO_LINK, NOT_PLACED)
+
+INCOMPLETE = {
+    "jvm-did-not-finish": "a test JVM ended before its tests did",
+    "stopped-early": "the build stops after a number of failures",
+    "reported-class-missing": "the build tool's report names failed classes that are not listed here",
+    "task-failed": "the build tool reports a failure the listed tests do not explain, or cannot tell",
+    "runner-not-journaled": "yoriwake could not note what failed on this test runner",
+    "develocity": "Develocity ran or chose the tests",
+    "journal-unreadable": "what a test JVM noted could not be read whole",
+}
+# True of every run of such a task, so with a build that passed they say nothing of this one.
+ALWAYS_INCOMPLETE = {"runner-not-journaled", "develocity"}
+
+# What the plugin says of a map the trusted list does not vouch for, which it clears.
+NOT_TRUSTED = {"map-untrusted", "map-unverified"}
+
+# Why the plugin could not judge every change against a test, by the token of its `linkUnjudged`.
+UNJUDGED = {
+    "map-unreadable": "the map could not be read",
+    "no-class-in-id": "its name gives no class",
+    "rules-not-computed": "what the change reaches could not be worked out",
+    "change-incomplete": "not everything that changed could be listed",
+    "class-not-named": "a changed class reaches it, and which one could not be told",
+    "changed-class-not-recorded": "the map cannot say which tests one of the changed classes reaches",
+    "change-set-empty": "no change that counts for its task was found",
+    "declarations-not-read": "what a test of its class may declare that it depends on was not compared "
+                             "with the change",
+}
+
+ID_SEGMENT = re.compile(r"\[([^\[\]:/]+):([^\[\]]*)\]")
+CLASS_KINDS = {"class", "class-template", "runner", "spec"}
+NESTED_KINDS = {"nested-class", "nested-class-template"}
+INVOCATION_KINDS = {"test-template-invocation", "class-template-invocation", "dynamic-test",
+                    "dynamic-container", "iteration"}
+
+
+def code(text) -> str:
+    """Text a pull request may have chosen, as one code span on one line: GitHub makes no link,
+    mention, HTML or formatting of what is in one, and nothing in it can end it."""
+    text = str(text)
+    clean = "".join(
+        "?" if ch == "`" or unicodedata.category(ch)[0] == "C"
+        else " " if ch.isspace() else ch for ch in text[:NAME_LENGTH])
+    return f"`{clean.strip() or '?'}{'...' if len(text) > NAME_LENGTH else ''}`"
+
+
+def plural(count: int, noun: str) -> str:
+    return f"{count} {noun}" + ("" if count == 1 else "s")
+
+
+class ChangedClass(NamedTuple):
+    name: str
+    file: str | None
+
+
+class Failure(NamedTuple):
+    """One entry of `failures` in last-run.json; the plugin's reference describes the fields.
+    `unjudged` is None only when the file says that everything that changed was judged."""
+    id: str
+    container: bool
+    finished: bool
+    passed_on_retry: bool
+    before: str
+    link: str
+    unjudged: str | None
+    own: list
+    own_count: int
+    of_class: list
+    of_class_count: int
+    rules: list
+
+
+class LastRun(NamedTuple):
+    task: str
+    map: bool
+    change_set: bool
+    refusal: str
+    map_digest: str
+    map_commit: str
+    complete: bool
+    incomplete: list
+    also_changed: list
+    failures: list
+
+
+def text_of(value) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def dicts(value) -> list:
+    return [item for item in value if isinstance(item, dict)] if isinstance(value, list) else []
+
+
+def strings(value) -> list:
+    return [item for item in value if isinstance(item, str)] if isinstance(value, list) else []
+
+
+def changed_classes(value) -> list:
+    return [ChangedClass(text_of(item.get("name")), text_of(item.get("file")) or None)
+            for item in dicts(value)]
+
+
+def read_last_run(path: Path) -> LastRun:
+    """The file, or a ValueError that says why not without quoting it."""
+    if path.stat().st_size > MAX_LAST_RUN_BYTES:
+        raise ValueError("it is too large")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError:  # an undecodable byte is one too
+        raise ValueError("it is not JSON") from None
+    if not isinstance(data, dict) or not isinstance(data.get("failures"), list):
+        raise ValueError("it is not what the plugin writes")
+    if data.get("version") != LAST_RUN_VERSION:
+        raise ValueError("this action does not know its version")
+    failures = []
+    for item in data["failures"]:
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+            raise ValueError("it is not what the plugin writes")
+        own = changed_classes(item.get("changedClasses"))
+        of_class = changed_classes(item.get("classChangedClasses"))
+
+        def count(name, listed):
+            value = item.get(name)
+            return max(value, len(listed)) if type(value) is int else len(listed)
+
+        unjudged = item.get("linkUnjudged", "absent")
+        unjudged = None if unjudged is None else str(unjudged)
+        failures.append(Failure(
+            item["id"], item.get("type") == "container", item.get("outcome") != "DID_NOT_FINISH",
+            item.get("passedOnRetry") is True, text_of(item.get("outcomeAtCapture")),
+            text_of(item.get("link")), unjudged, own, count("changedClassCount", own), of_class,
+            count("classChangedClassCount", of_class), strings(item.get("rules"))))
+    notes = data.get("run") if isinstance(data.get("run"), dict) else {}
+    return LastRun(text_of(data.get("task")), data.get("map") is True,
+                   data.get("changeSet") is True, text_of(notes.get("refusalKind")),
+                   text_of(data.get("mapDigest")), text_of(data.get("mapCommit")),
+                   data.get("complete") is True, dicts(data.get("incomplete")),
+                   strings(data.get("alsoChangedUnlinked")), failures)
+
+
+def paths_between(cwd, *commits):
+    """The files that differ, from the repository's top level, or None."""
+    status, out = _git(cwd, "diff", "--name-only", "--no-renames", "--no-relative", "-z",
+                        *commits, "--")
+    return {path for path in out.split("\0") if path} if status == 0 else None
+
+
+def changed_elsewhere(cwd, base, map_commit):
+    """The files that differ between the map's commit and where the pull request left `base`, and
+    that the pull request did not change; None when git does not say. A file in neither diff, such
+    as one the job itself wrote, is not among them."""
+    if base is None or not STAMP.fullmatch(map_commit):
+        return None
+    status, fork = _git(cwd, "merge-base", f"refs/remotes/origin/{base}", "HEAD")
+    if status != 0 or not SHA.fullmatch(fork):
+        return None
+    own, since = paths_between(cwd, fork, "HEAD"), paths_between(cwd, map_commit, fork)
+    return None if own is None or since is None else since - own
+
+
+def named(classes, hidden: bool) -> str:
+    text = ", ".join(code(c.name) for c in classes[:NAMES_SHOWN])
+    if hidden:
+        return text + " and others"
+    rest = len(classes) - NAMES_SHOWN
+    return f"{text} and {rest} more" if rest > 0 else text
+
+
+def place(failure: Failure, run: LastRun, vouched: bool, elsewhere, base: str):
+    """The group of one failure and what its line adds to its name; the first that holds. A file
+    counts as changed elsewhere only when `elsewhere` names it: in doubt it is the pull request's."""
+    if not run.map and run.refusal not in NOT_TRUSTED:
+        return NOT_PLACED, "this run had no map to compare with"
+    if not vouched:
+        return NOT_PLACED, "this run's map is not known to be one the default branch recorded"
+    if failure.link == "not-in-map":
+        return NOT_PLACED, "new, or renamed"
+
+    def mine(classes):
+        return [c for c in classes if c.file is None or c.file not in (elsewhere or ())]
+
+    was = {"FAILED": "failed", "FLAKY": "was flaky"}.get(failure.before)
+    earlier = f"; it already {was} when the map was recorded" if was else ""
+    for ran, classes, count in (("ran", failure.own, failure.own_count),
+                                ("another test of its class ran", failure.of_class,
+                                 failure.of_class_count)):
+        found, hidden = mine(classes), count > len(classes)
+        if found:
+            return LINKED, f"{ran} {named(found, hidden)}{earlier}"
+        if hidden:
+            return LINKED, (f"{ran} {count} changed classes, too many to tell this pull "
+                            f"request's from the others{earlier}")
+    if failure.link == "declares" or "declares-changed-path" in failure.rules:
+        return LINKED, f"its class declares a dependency on a changed file{earlier}"
+    ran_changed = failure.link in ("coverage", "class")
+    unchecked = failure.unjudged is not None or not (ran_changed or failure.link in ("shared-jvm", "none"))
+    because = f": {UNJUDGED[failure.unjudged]}" if failure.unjudged in UNJUDGED else ""
+    if was:
+        notes = ["flaky then"] if failure.before == "FLAKY" else []
+        if failure.link == "no-change-set":
+            notes.append("this run checked neither where the map comes from nor whether this change "
+                         "reaches it")
+        elif unchecked:
+            notes.append(f"whether this change reaches it could not be checked{because}")
+        return BEFORE, "; ".join(notes)
+    if failure.link == "no-change-set":
+        return NOT_PLACED, "this run did not work out what changed"
+    if unchecked and not ran_changed:
+        return NOT_PLACED, f"yoriwake cannot tell whether this change reaches it{because}"
+    notes = []
+    for ran, classes in (("it ran", failure.own), ("another test of its class ran", failure.of_class)):
+        if classes:
+            notes.append(f"{ran} {named(classes, False)}, which {base} changed and this pull request did not")
+            break
+    if unchecked:
+        return NOT_PLACED, "; ".join([*notes, f"yoriwake cannot tell whether this change reaches it too{because}"])
+    if failure.link == "shared-jvm" or any(r.startswith("shares-jvm-") for r in failure.rules):
+        notes.append("it ran in a test JVM after something that changed was loaded or read")
+    return NO_LINK, "; ".join(notes)
+
+
+class TestName(NamedTuple):
+    """What an id names. The invocations of one parameterized test share it."""
+    classes: tuple
+    test: str
+
+    def label(self, whole: bool) -> str:
+        names = list(self.classes)
+        if names and not whole:
+            names[0] = names[0].rsplit(".", 1)[-1]
+        return ".".join(names + ([self.test] if self.test else []))
+
+
+def test_name(test_id: str) -> TestName:
+    classes, rest = [], []
+    # An id is as long as the pull request makes it, and only its start is shown.
+    for kind, value in ID_SEGMENT.findall(test_id[:4000]):
+        value = urllib.parse.unquote(value)
+        if kind in CLASS_KINDS:
+            classes, rest = [value], []
+        elif kind in NESTED_KINDS:
+            classes.append(value)
+        elif kind not in INVOCATION_KINDS and kind != "engine":
+            rest.append(value)
+    test = " > ".join(rest)
+    # Vintage names a test `adds(dev.demo.SumTest)`.
+    if classes and test.endswith(f"({classes[0]})"):
+        test = test[:-len(classes[0]) - 2]
+    return TestName(tuple(classes), test if classes or test else test_id)
+
+
+class Line(NamedTuple):
+    name: TestName
+    container: bool
+    finished: bool
+    task: str
+    note: str
+
+
+def write_group(lines: dict, several_tasks: bool) -> list:
+    """The group's list: the first ten open, the rest folded, up to the group's share of bytes."""
+    spelled = {}
+    for line in lines:
+        spelled.setdefault(line.name.label(False), set()).add(line.name)
+    out, size, shown = [], 0, 0
+    for index, (line, count) in enumerate(lines.items()):
+        short = line.name.label(False)
+        text = "- " + code(line.name.label(True) if len(spelled[short]) > 1 else short)
+        if line.container and not line.name.test:
+            text += " (its set-up, or the class as a whole)"
+        if count > 1:
+            text += f" ({count} failures)"
+        if several_tasks:
+            text += f" in {code(line.task)}"
+        if not line.finished:
+            text += ", which did not finish"
+        if line.note.startswith("ran "):
+            text += ("" if line.finished else ",") + f" {line.note}"
+        elif line.note:
+            text += f": {line.note}"
+        size += len(text.encode("utf-8")) + 1
+        if size > GROUP_BYTES:
+            break
+        if index == SHOWN:
+            out += ["", "", ""]
+        out.append(text)
+        shown += count
+    folded = len(out) - SHOWN - 3
+    if folded > 0:
+        out[SHOWN + 1] = f"<details><summary>{plural(folded, 'more line')}</summary>"
+        out += ["", "</details>"]
+    hidden = sum(lines.values()) - shown
+    if hidden:
+        out += ["", f"{plural(hidden, 'more failure')} not shown: this summary has a size limit."]
+    return out
+
+
+def why_incomplete(runs, several_tasks: bool) -> list:
+    out = []
+    for run in runs:
+        reasons = {}
+        for item in run.incomplete:
+            kind = text_of(item.get("kind"))
+            classes = reasons.setdefault(INCOMPLETE.get(kind, "for a reason this action does not know"), [])
+            if kind == "reported-class-missing" and text_of(item.get("detail")):
+                classes.append(item["detail"])
+        told = []
+        for reason, classes in reasons.items():
+            names = ", ".join(code(name) for name in classes[:FILES_SHOWN])
+            rest = len(classes) - FILES_SHOWN
+            told.append(reason + (f" ({names}{f' and {rest} more' if rest > 0 else ''})" if names else ""))
+        out += [(f"In {code(run.task)}, this" if several_tasks else "This")
+                + f" list may be incomplete: {'; '.join(told) or 'no reason is given'}.", ""]
+    return out
+
+
+def failures_section(runs, *, elsewhere, base: str, default_branch: str, recorded, passed: bool) -> list:
+    """The failing tests of a pull request, sorted by what the map knows of them.
+
+    `runs` are `(last run, whether its map is one a run of the default branch recorded)`;
+    `elsewhere` answers a run's files that only the base branch changed. Nothing where nothing failed."""
+    groups = {group: {} for group in GROUPS}
+    retried, containers, unsure, also_changed = 0, 0, False, set()
+    several = len({run.task for run, _ in runs}) > 1
+    for run, vouched in runs:
+        listed = [failure for failure in run.failures if not failure.passed_on_retry]
+        retried += len(run.failures) - len(listed)
+        if not listed:
+            continue
+        files, unlinked = elsewhere(run), False
+        for failure in listed:
+            containers += failure.container
+            group, note = place(failure, run, vouched, files, base)
+            unsure = unsure or (group == LINKED and files is None)
+            unlinked = unlinked or (vouched and group != LINKED)
+            line = Line(test_name(failure.id), failure.container, failure.finished, run.task, note)
+            groups[group][line] = groups[group].get(line, 0) + 1
+        if unlinked:
+            also_changed.update(path for path in run.also_changed if path not in (files or ()))
+    totals = {group: sum(lines.values()) for group, lines in groups.items()}
+    total = sum(totals.values())
+    # With a build that passed, only what tells this run from any other of its task counts.
+    in_doubt = [run for run, _ in runs if not run.complete and (total or not passed or any(
+        item.get("kind") not in ALWAYS_INCOMPLETE for item in run.incomplete))]
+    if not total and not retried and not in_doubt:
+        return []
+    if total:
+        what = plural(total, "failure") if containers else f"{plural(total, 'test')} failed"
+        out = [f"#### {'At least ' if in_doubt else ''}{what}", ""]
+    else:
+        out = ["#### No failing test is listed", ""] if in_doubt else []
+    out += why_incomplete(in_doubt, several)
+
+    def group(kind, title, before=(), after=()):
+        if groups[kind]:
+            out.extend([title, "", *before, *write_group(groups[kind], several), "", *after])
+
+    group(LINKED, f"**Linked to this pull request ({totals[LINKED]})**", before=[
+        f"Changes only {base} made may be among these: git did not tell them apart.", ""] if unsure else [])
+    files = sorted(also_changed)
+    rest = len(files) - FILES_SHOWN
+    also = [f"Also changed, and yoriwake cannot link {'it' if len(files) == 1 else 'them'} to tests: "
+            f"{', '.join(code(path) for path in files[:FILES_SHOWN])}"
+            + (f" and {rest} more." if rest > 0 else "."), ""] if files else []
+    group(BEFORE, f"**Failing before ({totals[BEFORE]})**, in the map {default_branch} saved"
+                  + (f" at {code(recorded[:7])}" if recorded else ""), before=also)
+    group(NO_LINK, f"**No link found ({totals[NO_LINK]})**", before=() if groups[BEFORE] else also, after=[
+        "This can be a flaky test, or a link yoriwake cannot see: this pull request can still be "
+        f"the cause. Measured on yoriwake {MEASURED_ON} over open source projects, "
+        f"{UNLINKED_CAUSED} of {CAUSED:,} failures that an edit of one class caused had no link. That is not the chance that a failure listed here is unrelated.",
+        ""])
+    group(NOT_PLACED, f"**Not placed ({totals[NOT_PLACED]})**",
+          before=() if groups[BEFORE] or groups[NO_LINK] else also)
+    if retried:
+        out += [f"{plural(retried, 'more test' if total else 'test')} failed, then passed on a retry.", ""]
+    return out
+
+
+# --- the summary's text --------------------------------------------------------------------------
+
+
+def summarise(map_dir, since, commit, kind, flags, warnings, stage_dir, failing=()):
+    """The job summary's markdown, and the observation reports staged for upload. `failing` is the
+    section on the failing tests."""
     map_dir, stage_dir = Path(map_dir), Path(stage_dir)
-    lines = ["### yoriwake", ""]
+    lines = ["### yoriwake", "", *failing]
     asked = f"**{kind}**" if kind else "**record** (no flags were chosen)"
     lines.append(f"Commit `{cell(commit)}`. Run kind the action asked for: {asked}"
                  + (f", with `{cell(flags)}`." if flags else "."))
@@ -650,11 +1051,13 @@ def set_outputs(**values):
         sys.stdout.write(text)
 
 
-def event():
+def event(quiet=False):
     """The event's name and payload. A dispatched test of the action may supply both instead.
 
     Only on a dispatched run: elsewhere an earlier step can set the variables through
     GITHUB_ENV, and a pull request's code posing as a push would save the map.
+
+    `quiet` where an earlier step has warned of an unreadable one already.
     """
     name = os.environ.get("GITHUB_EVENT_NAME", "")
     path = os.environ.get("GITHUB_EVENT_PATH", "")
@@ -667,7 +1070,8 @@ def event():
         if not isinstance(payload, dict):
             raise ValueError("not an object")
     except (OSError, ValueError) as error:
-        warn(f"the event payload could not be read ({error})")
+        if not quiet:
+            warn(f"the event payload could not be read ({error})")
         payload = None
     return name, payload
 
@@ -848,6 +1252,63 @@ def run_unstash():
     shutil.rmtree(stash)
 
 
+def failing_tests(map_dir: Path, since) -> list:
+    """The summary's section on the failing tests of a pull request, from the `last-run.json` each
+    task left; empty with a plugin release that writes none."""
+    name, payload = event(quiet=True)
+    if name != "pull_request" or not map_dir.is_dir():
+        return []
+    trusted_list = Path(os.environ.get("YORIWAKE_TRUSTED_LIST", ""))
+    try:
+        trusted = set(parse_trusted_list(trusted_list.read_text(encoding="utf-8"))
+                      if trusted_list.is_file() else ())
+    except (OSError, UnicodeDecodeError):
+        trusted = set()
+    # The digest in the file is the restored map's own word. The plugin holds the map against the
+    # list only when it was passed one, and before it works out what changed. A requested full run
+    # works nothing out, so what is said of it says that too.
+    flags = [flag[2:].partition("=")[0] for flag in os.environ.get("YORIWAKE_FLAGS", "").split()]
+
+    def vouched(run, task_dir):
+        digest = DIGEST_LINE.fullmatch(run.map_digest)
+        return ("yoriwake.trustedMaps" in flags
+                and run.refusal not in NOT_TRUSTED
+                and (run.change_set or "yoriwake.fullRun" in flags)
+                and digest is not None and f"{task_dir}\t{digest.group(1)}" in trusted)
+
+    runs, unreadable = [], []
+    for path in sorted(map_dir.glob("*/raw/last-run.json")):
+        task_dir = path.parent.parent.name
+        if not fresh(path, since):
+            continue
+        try:
+            run = read_last_run(path)
+        except (OSError, ValueError, RecursionError, MemoryError) as error:
+            why = error if type(error) is ValueError else type(error).__name__
+            unreadable += [f"The failing tests of {code(task_label(task_dir))} could not be read: {why}.", ""]
+            continue
+        runs.append((run, vouched(run, task_dir)))
+    branch = os.environ.get("YORIWAKE_DEFAULT_BRANCH", "").strip()
+    if not branch and isinstance(payload, dict):
+        branch = (payload.get("repository") or {}).get("default_branch") or ""
+    base = pull_request_base(payload)
+    known = {}
+
+    def elsewhere(run):
+        if run.map_commit not in known:
+            known[run.map_commit] = changed_elsewhere(os.getcwd(), base, run.map_commit)
+        return known[run.map_commit]
+
+    section = failures_section(
+        runs, elsewhere=elsewhere, base=code(base) if base else "the base branch",
+        default_branch=code(branch) if is_branch_name(branch) else "the default branch",
+        recorded=key_commit(os.environ.get("YORIWAKE_MATCHED_KEY", "")),
+        passed=os.environ.get("YORIWAKE_BUILD_OUTCOME") == "success") + unreadable
+    if len("\n".join(section).encode("utf-8")) > SECTION_BYTES:
+        return ["The failing tests are not listed: they take more than a summary can hold.", ""]
+    return section
+
+
 def run_summary():
     started = os.environ.get("YORIWAKE_STARTED", "")
     since = float(started) if started.replace(".", "", 1).isdigit() else None
@@ -860,9 +1321,14 @@ def run_summary():
     if code != 0:
         commit = os.environ.get("GITHUB_SHA", "unknown")
     stage = (state or Path(".")) / "observation"
+    map_dir = Path(os.environ.get("YORIWAKE_MAP_DIR", ".gradle/yoriwake"))
+    try:
+        failing = failing_tests(map_dir, since)
+    except Exception as error:  # whatever a file holds, the rest of the summary is written
+        failing = [f"The failing tests could not be sorted ({type(error).__name__}).", ""]
     text, staged = summarise(
-        Path(os.environ.get("YORIWAKE_MAP_DIR", ".gradle/yoriwake")), since, commit,
-        os.environ.get("YORIWAKE_KIND", ""), os.environ.get("YORIWAKE_FLAGS", ""), warnings, stage)
+        map_dir, since, commit, os.environ.get("YORIWAKE_KIND", ""),
+        os.environ.get("YORIWAKE_FLAGS", ""), warnings, stage, failing)
     target = os.environ.get("GITHUB_STEP_SUMMARY")
     if target:
         with open(target, "a", encoding="utf-8") as handle:
@@ -870,6 +1336,15 @@ def run_summary():
     else:
         sys.stdout.write(text)
     set_outputs(observations="true" if staged else "false", observation_dir=str(stage))
+    if state is not None:
+        # A copy, since no later step can read what this one gave GitHub.
+        try:
+            handle, copy = tempfile.mkstemp(dir=state)
+            with os.fdopen(handle, "w", encoding="utf-8") as opened:
+                opened.write(text)
+            os.replace(copy, state / "summary.md")
+        except OSError as error:
+            print(f"yoriwake: no copy of the summary was kept ({type(error).__name__})")
 
 
 COMMANDS = {"flags": run_flags, "deepen": run_deepen, "trusted": run_trusted,

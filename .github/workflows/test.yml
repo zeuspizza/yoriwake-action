@@ -285,7 +285,7 @@ jobs:
           HISTORY_READY: ${{ steps.honest.outputs.history-ready }}
         run: >-
           python3 pr/.github/selftest.py check --outcome failure --kind select
-          --map-restored true --history-ready true --ran selected --broken
+          --map-restored true --history-ready true --ran selected --broken --linked
 
       # Shadow: a crafted map saved in the pull request's own scope under main's key, as a
       # reverted workflow edit can. Its scope is searched first, the lookup lists main's honest
@@ -585,7 +585,7 @@ jobs:
           HISTORY_READY: ${{ steps.select.outputs.history-ready }}
         run: >-
           python3 .github/selftest.py check --outcome failure --kind select
-          --map-restored true --history-ready true --ran selected --broken
+          --map-restored true --history-ready true --ran selected --broken --linked
 
       # The same pull request with the restore step failing: a key longer than the cache allows.
       - id: long-key
@@ -722,7 +722,7 @@ jobs:
           HISTORY_READY: ${{ steps.observe.outputs.history-ready }}
         run: >-
           python3 .github/selftest.py check --outcome failure --kind observe
-          --map-restored true --history-ready true --ran all --broken --observed
+          --map-restored true --history-ready true --ran all --broken --observed --linked
 
       # A crafted map saved under the restore prefix, as a pull request's own run saves one through
       # a workflow edit it then reverts. No run uploaded digests for that entry, so the list names
@@ -939,4 +939,33 @@ jobs:
           HISTORY_READY: ${{ steps.select.outputs.history-ready }}
         run: >-
           python3 .github/selftest.py check --outcome failure --kind select
-          --map-restored true --history-ready true --ran selected --broken
+          --map-restored true --history-ready true --ran selected --broken --linked
+
+      # The same pull request observing: every test runs, and the summary says the same of both.
+      - if: ${{ !cancelled() }}
+        run: |
+          python3 .github/selftest.py reset
+          python3 .github/selftest.py mutate
+      - id: observe
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: ./
+        env:
+          YORIWAKE_EVENT_NAME: pull_request
+          YORIWAKE_EVENT_PATH: ${{ runner.temp }}/pr.json
+        with:
+          working-directory: fixture
+          build-tool: maven
+          maven-args: --batch-mode
+          key: ${{ env.KEY }}
+          observe: true
+      - name: check observe ran every test and linked the broken ones
+        if: ${{ !cancelled() }}
+        env:
+          ACTION_OUTCOME: ${{ steps.observe.outcome }}
+          RUN_KIND: ${{ steps.observe.outputs.run-kind }}
+          MAP_RESTORED: ${{ steps.observe.outputs.map-restored }}
+          HISTORY_READY: ${{ steps.observe.outputs.history-ready }}
+        run: >-
+          python3 .github/selftest.py check --outcome failure --kind observe
+          --map-restored true --history-ready true --ran all --broken --observed --linked
