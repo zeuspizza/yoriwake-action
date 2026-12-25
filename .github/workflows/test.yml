@@ -276,6 +276,11 @@ jobs:
         with:
           working-directory: fixture
           key: ${{ env.CASE_KEY }}
+      # On a release's own pull request this step is red by design when the new plugin's map
+      # digest covers other files than the last one's: main's newest entry and its trusted list
+      # were recorded by the older plugin, so the new one runs every test, and the log says
+      # "the trusted-map list was written by yoriwake ...". Nothing else may be red. Merge, wait
+      # for main's push run to record the map, then re-run this job: it must narrow and pass.
       - name: check the pull request narrowed from main's map
         if: steps.recorded.outputs.jdk != '' && matrix.case == 'honest'
         env:

@@ -34,6 +34,8 @@ After the plugin's `v<version>` is tagged and published to the Gradle Plugin Por
 3. Every example and link naming an action version names `v<version>`.
 4. The test workflow, dispatched once on the branch with no `plugin-ref`, passes on every OS:
    `gh workflow run test.yml --ref <branch>`.
+   Its `map provenance on real events (honest)` job is red by design when the release changed what
+   the map digest covers; merge at once, and before the tag re-run it once `main`'s push run is green.
 
 Then, on the merged commit of `main`:
 
