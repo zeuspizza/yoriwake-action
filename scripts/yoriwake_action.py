@@ -602,6 +602,9 @@ UNJUDGED = {
 }
 
 ID_SEGMENT = re.compile(r"\[([^\[\]:/]+):([^\[\]]*)\]")
+# A plain JUnit 4 or TestNG test, whose method is written as the runner names it, a row of a
+# parameterized one after it: `sums[0]`, `sums[1: x=2]`. No method's own name can hold a `[`.
+PLAIN_ID = re.compile(r"\[engine:(?:junit4|testng)\]/\[class:([^\[\]]*)\]/\[method:(.*?)\]?", re.DOTALL)
 CLASS_KINDS = {"class", "class-template", "runner", "spec"}
 NESTED_KINDS = {"nested-class", "nested-class-template"}
 INVOCATION_KINDS = {"test-template-invocation", "class-template-invocation", "dynamic-test",
@@ -784,7 +787,8 @@ def place(failure: Failure, run: LastRun, vouched: bool, elsewhere, base: str):
     notes = []
     for ran, classes in (("it ran", failure.own), ("another test of its class ran", failure.of_class)):
         if classes:
-            notes.append(f"{ran} {named(classes, False)}, which {base} changed and this pull request did not")
+            files = "whose file" if len(classes) == 1 else "whose files"
+            notes.append(f"{ran} {named(classes, False)}, {files} {base} changed and this pull request did not")
             break
     if unchecked:
         return NOT_PLACED, "; ".join([*notes, f"yoriwake cannot tell whether this change reaches it too{because}"])
@@ -808,6 +812,9 @@ class TestName(NamedTuple):
 def test_name(test_id: str) -> TestName:
     classes, rest = [], []
     # An id is as long as the pull request makes it, and only its start is shown.
+    plain = PLAIN_ID.fullmatch(test_id[:4000])
+    if plain:
+        return TestName((plain[1],), plain[2].split("[")[0].strip() or plain[2])
     for kind, value in ID_SEGMENT.findall(test_id[:4000]):
         value = urllib.parse.unquote(value)
         if kind in CLASS_KINDS:

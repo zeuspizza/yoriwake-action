@@ -1889,7 +1889,7 @@ chance that a failure listed here is unrelated.
 
     def test_a_class_only_the_base_branch_changed_is_no_link(self):
         run = last_run(failure(jupiter_id("ATest"), "coverage", own=[BASES]))
-        self.assertPlaced("No link found", ": it ran `dev.demo.Base`, which `main` changed and this pull request did not",
+        self.assertPlaced("No link found", ": it ran `dev.demo.Base`, whose file `main` changed and this pull request did not",
                           self.section(run, elsewhere=[BASES["file"]]))
         both = last_run(failure(jupiter_id("ATest"), "coverage", own=[BASES], of_class=[BASES, ROUTER]))
         self.assertPlaced("Linked to this pull request",
@@ -1923,12 +1923,12 @@ chance that a failure listed here is unrelated.
         tell = "yoriwake cannot tell whether this change reaches it"
         why = "the map cannot say which tests one of the changed classes reaches"
         beside = failure(jupiter_id("ATest"), "class", of_class=[BASES], linkUnjudged="class-not-named")
-        self.assertPlaced("Not placed", ": another test of its class ran `dev.demo.Base`, which `main` changed "
+        self.assertPlaced("Not placed", ": another test of its class ran `dev.demo.Base`, whose file `main` changed "
                           f"and this pull request did not; {tell} too: a changed class reaches it, and which "
                           "one could not be told", self.section(last_run(beside), elsewhere=base))
         for link, own, note in (
                 ("shared-jvm", [], f": {tell}: {why}"), ("unknown", [], f": {tell}: {why}"),
-                ("coverage", [BASES], ": it ran `dev.demo.Base`, which `main` changed and this pull request "
+                ("coverage", [BASES], ": it ran `dev.demo.Base`, whose file `main` changed and this pull request "
                                       f"did not; {tell} too: {why}")):
             one = failure(jupiter_id("ATest"), link, own=own, linkUnjudged="changed-class-not-recorded")
             self.assertPlaced("Not placed", note, self.section(last_run(one), elsewhere=base))
@@ -1946,7 +1946,7 @@ chance that a failure listed here is unrelated.
     def test_a_run_of_every_test_that_judged_every_change_says_what_the_base_branch_changed(self):
         run = {**last_run()["run"], "outcome": "full-run", "fullRunKind": "unmappable-paths"}
         one = failure(jupiter_id("ATest"), "coverage", own=[BASES], linkUnjudged=None)
-        self.assertPlaced("No link found", ": it ran `dev.demo.Base`, which `main` changed and this pull "
+        self.assertPlaced("No link found", ": it ran `dev.demo.Base`, whose file `main` changed and this pull "
                           "request did not", self.section(last_run(one, run=run), elsewhere=[BASES["file"]]))
 
     def test_files_no_test_can_be_linked_to_are_named_once_with_what_failed_before_too(self):
@@ -2047,9 +2047,24 @@ chance that a failure listed here is unrelated.
                 ("[engine:junit-platform-suite]/[suite:dev.All]/[engine:junit-jupiter]/[class:dev.demo.ATest]"
                  "/[method:a()]", "ATest.a()"),
                 ("[engine:cucumber]/[feature:classpath%3Aa.feature]/[scenario:3]", "classpath:a.feature > 3"),
+                ("[engine:junit4]/[class:dev.demo.SumTest]/[method:adds]", "SumTest.adds"),
+                ("[engine:junit4]/[class:dev.demo.SumTest]/[method:adds[0]]", "SumTest.adds"),
+                ("[engine:junit4]/[class:dev.demo.SumTest]/[method:adds[1: x=2]]", "SumTest.adds"),
+                ("[engine:junit4]/[class:dev.demo.SumTest]/[method:adds[[a:b]/[c:d] 100%25]]",
+                 "SumTest.adds"),
+                ("[engine:junit4]/[class:dev.demo.SumTest]/[method:100%25 sums]", "SumTest.100%25 sums"),
+                ("[engine:junit4]/[class:dev.demo.SumTest]/[method:[0]]", "SumTest.[0]"),
+                ("[engine:testng]/[class:dev.demo.SumTest]/[method:adds]", "SumTest.adds"),
+                ("[engine:testng]/[class:dev.demo.SumTest]", "SumTest"),
                 ("no id at all", "no id at all"), ("", "?")):
             text = self.section(last_run(failure(given)))
             self.assertIn(f"- `{shown}`", text.splitlines())
+
+    def test_the_rows_of_a_plain_junit_4_method_are_one_line_and_two_methods_are_two(self):
+        plain = "[engine:junit4]/[class:dev.demo.SumTest]/[method:"
+        text = self.section(last_run(failure(plain + "adds[0]]"), failure(plain + "adds[1: x=2]]"),
+                                     failure(plain + "doubles[0]]")))
+        self.assertIn("- `SumTest.adds` (2 failures)\n- `SumTest.doubles`", text)
 
     def test_classes_of_one_simple_name_are_told_apart(self):
         text = self.section(last_run(failure(jupiter_id("ATest")),
@@ -2229,7 +2244,7 @@ class FailingTestsStep(unittest.TestCase):
         self.assertTrue(text.startswith("### yoriwake\n\n#### 3 tests failed\n"), text)
         self.assertIn("**Linked to this pull request (2)**\n\n- `AlphaTest.works()` ran `dev.demo.Alpha`\n"
                       "- `DeltaTest.works()` ran `dev.demo.Delta`\n", text)
-        self.assertIn("- `BetaTest.works()`: it ran `dev.demo.Beta`, which `main` changed and this pull request did not", text)
+        self.assertIn("- `BetaTest.works()`: it ran `dev.demo.Beta`, whose file `main` changed and this pull request did not", text)
         self.assertNotIn("git did not tell", text)
         self.assertIn("| Task |", text)
 
@@ -2254,7 +2269,7 @@ class FailingTestsStep(unittest.TestCase):
 
 Also changed, and yoriwake cannot link it to tests: `fixture/src/main/resources/application.yml`.
 
-- `BetaTest.doubles()`: it ran `dev.demo.Beta`, which `main` changed and this pull request did not; \
+- `BetaTest.doubles()`: it ran `dev.demo.Beta`, whose file `main` changed and this pull request did not; \
 it ran in a test JVM after something that changed was loaded or read
 """, texts[0])
 
@@ -2307,7 +2322,7 @@ it ran in a test JVM after something that changed was loaded or read
         git(repo, "checkout", "-q", "-b", "behind", self.recorded)
         text = self.summary(last_run(failure(jupiter_id("BetaTest"), "coverage", own=self.classes("Beta")),
                                      mapCommit=newest), repo)
-        self.assertIn("- `BetaTest.works()`: it ran `dev.demo.Beta`, which `main` changed and this pull "
+        self.assertIn("- `BetaTest.works()`: it ran `dev.demo.Beta`, whose file `main` changed and this pull "
                       "request did not", text)
 
     def test_a_merge_commit_in_a_shallow_clone_is_read_as_the_pull_request(self):

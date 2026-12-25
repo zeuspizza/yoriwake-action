@@ -204,8 +204,8 @@ the failing tests, each under one of these:
 | Group | Meaning |
 |---|---|
 | Linked to this pull request | The test, or another test of its class, ran code this pull request changed, or its class declares a dependency on a changed file. The changed classes are named. |
-| Failing before | It has no such link, and it failed or was flaky in the default branch's map, which a run at the commit named saved. |
-| No link found | Neither. The test may be flaky, or the link is one yoriwake cannot see, such as through a configuration file: **the pull request can still be the cause**. A test that ran only code the base branch changed says so. |
+| Failing before | It has no such link, or none could be checked (its line then says so), and it failed or was flaky in the default branch's map, which a run at the commit named saved. |
+| No link found | Neither. The test may be flaky, or the link is one yoriwake cannot see, such as through a configuration file: **the pull request can still be the cause**. Where every changed class it, or another test of its class, ran is in a file only the base branch changed, the line says so. |
 | Not placed | It cannot be told, and the line says why: the test is new or renamed, the run could not link every change to tests, or its map is not known to be one the default branch recorded. |
 
 It changes nothing about the run: a red job stays red, and nothing is run again.
