@@ -602,12 +602,12 @@ UNJUDGED = {
 }
 
 ID_SEGMENT = re.compile(r"\[([^\[\]:/]+):([^\[\]]*)\]")
-# A plain JUnit 4 or TestNG test, whose method is written as the runner names it, a row of a
-# parameterized one after it: `sums[0]`, `sums[1: x=2]`. No method's own name can hold a `[`.
-PLAIN_ID = re.compile(r"\[engine:(?:junit4|testng)\]/\[class:([^\[\]]*)\]/\[method:(.*?)\]?", re.DOTALL)
+# A plain JUnit 4 test, whose method is written as the runner names it, a row of a parameterized one
+# after it: `sums[0]`, `sums[1: x=2]`. No method's own name can hold a `[`, and no segment follows.
+PLAIN_ID = re.compile(r"\[engine:junit4\]/\[class:([^\[\]]*)\]/\[method:(.*?)\]?", re.DOTALL)
 CLASS_KINDS = {"class", "class-template", "runner", "spec"}
 NESTED_KINDS = {"nested-class", "nested-class-template"}
-INVOCATION_KINDS = {"test-template-invocation", "class-template-invocation", "dynamic-test",
+INVOCATION_KINDS = {"invoc", "test-template-invocation", "class-template-invocation", "dynamic-test",
                     "dynamic-container", "iteration"}
 
 

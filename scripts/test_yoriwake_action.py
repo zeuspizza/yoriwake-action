@@ -2056,6 +2056,13 @@ chance that a failure listed here is unrelated.
                 ("[engine:junit4]/[class:dev.demo.SumTest]/[method:[0]]", "SumTest.[0]"),
                 ("[engine:testng]/[class:dev.demo.SumTest]/[method:adds]", "SumTest.adds"),
                 ("[engine:testng]/[class:dev.demo.SumTest]", "SumTest"),
+                ("[engine:testng]/[class:dev.demo.SumTest]/[method:adds(int)]", "SumTest.adds(int)"),
+                ("[engine:testng]/[class:dev.demo.SumTest]/[method:adds(int)]/[invoc:0]", "SumTest.adds(int)"),
+                ("[engine:testng]/[class:dev.demo.SumTest$Inner]/[method:adds(int)]/[invoc:12]",
+                 "SumTest$Inner.adds(int)"),
+                ("[engine:testng]/[class:dev.demo.SumTest]/[method:adds %5B1%5D(int)]/[invoc:0]",
+                 "SumTest.adds [1](int)"),
+                ("[engine:junit4]/[class:dev.demo.SumTest$Inner]/[method:adds[0]]", "SumTest$Inner.adds"),
                 ("no id at all", "no id at all"), ("", "?")):
             text = self.section(last_run(failure(given)))
             self.assertIn(f"- `{shown}`", text.splitlines())
@@ -2065,6 +2072,11 @@ chance that a failure listed here is unrelated.
         text = self.section(last_run(failure(plain + "adds[0]]"), failure(plain + "adds[1: x=2]]"),
                                      failure(plain + "doubles[0]]")))
         self.assertIn("- `SumTest.adds` (2 failures)\n- `SumTest.doubles`", text)
+
+    def test_the_rows_of_a_testng_data_provider_are_one_line(self):
+        method = "[engine:testng]/[class:dev.demo.SumTest]/[method:adds(int)]"
+        text = self.section(last_run(failure(method + "/[invoc:0]"), failure(method + "/[invoc:1]")))
+        self.assertIn("- `SumTest.adds(int)` (2 failures)", text)
 
     def test_classes_of_one_simple_name_are_told_apart(self):
         text = self.section(last_run(failure(jupiter_id("ATest")),
