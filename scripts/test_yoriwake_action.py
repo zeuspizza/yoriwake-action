@@ -1859,7 +1859,7 @@ Also changed, and yoriwake cannot link it to tests: `app/src/main/resources/appl
 - `MailTest.sends()`: it ran in a test JVM after something that changed was loaded or read
 
 This can be a flaky test, or a link yoriwake cannot see: this pull request can still be the cause. \
-Measured on yoriwake 0.11.0 over open source projects, 54 of 4,050 failures that an edit of one \
+Measured on yoriwake 0.13.0 over open source projects, 53 of 4,028 failures that an edit of one \
 class caused had no link. That is not the \
 chance that a failure listed here is unrelated.
 

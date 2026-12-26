@@ -568,7 +568,7 @@ FILES_SHOWN = 5
 NAME_LENGTH = 200
 # Of the failures a changed class caused, those the rule below finds no link for: counted over
 # generated edits of one class each. The README names the figure too.
-UNLINKED_CAUSED, CAUSED, MEASURED_ON = 54, 4050, "0.11.0"
+UNLINKED_CAUSED, CAUSED, MEASURED_ON = 53, 4028, "0.13.0"
 
 LINKED, BEFORE, NO_LINK, NOT_PLACED = "linked", "before", "no-link", "not-placed"
 GROUPS = (LINKED, BEFORE, NO_LINK, NOT_PLACED)

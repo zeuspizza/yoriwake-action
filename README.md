@@ -37,7 +37,7 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-      - uses: zeuspizza/yoriwake-action@v0.12.0
+      - uses: zeuspizza/yoriwake-action@v0.13.0
 ```
 
 On Maven the same job runs `./mvnw` when the working directory holds it, else `mvn`; the action
@@ -49,7 +49,7 @@ picks Maven when the working directory has a `pom.xml` and no `gradlew`:
           distribution: temurin
           java-version: '21'
           cache: maven
-      - uses: zeuspizza/yoriwake-action@v0.12.0
+      - uses: zeuspizza/yoriwake-action@v0.13.0
         with:
           tasks: verify
           maven-args: --batch-mode
@@ -58,8 +58,8 @@ picks Maven when the working directory has a `pom.xml` and no `gradlew`:
 The default checkout is enough: on a pull request the action fetches the base branch and deepens a
 shallow clone as far as it needs.
 
-Use the newest action release whose minor version is the plugin release your build applies: `v0.12.0`
-for plugin `0.12.0`. The cache key carries the map format of that plugin release, so an upgrade of both starts
+Use the newest action release whose minor version is the plugin release your build applies: `v0.13.0`
+for plugin `0.13.0`. The cache key carries the map format of that plugin release, so an upgrade of both starts
 from a cache miss rather than from a map the plugin would refuse. Releases are immutable, so a
 release's tag always names the code that was released; pin its commit SHA instead if your policy
 asks for one.
@@ -216,7 +216,7 @@ It changes nothing about the run: a red job stays red, and nothing is run again.
   where to look first, not as proof.
 - With the `yoriwake:full-run` label nothing is compared, so only "Failing before" can be told, and
   the line says that the map's origin was not checked.
-- "54 of 4,050 failures had no link" was measured on yoriwake 0.11.0 over open source projects: one
+- "53 of 4,028 failures had no link" was measured on yoriwake 0.13.0 over open source projects: one
   class edited at a time, and the tests that then failed. It says how often a real cause goes unseen when code
   was edited, not how likely it is that a failure without a link is unrelated.
 - The names of failing tests, changed classes and changed files appear in the summary, as code. What a
