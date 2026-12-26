@@ -3,7 +3,7 @@ rootProject.name = "demo"
 // The plugin under test: the released version by default, or the version a workflow job built
 // from source and published to the local Maven repository (`-PyoriwakeVersion=...`).
 pluginManagement {
-    val yoriwakeVersion = providers.gradleProperty("yoriwakeVersion").getOrElse("0.12.0")
+    val yoriwakeVersion = providers.gradleProperty("yoriwakeVersion").getOrElse("0.13.0")
     repositories {
         mavenLocal()
         gradlePluginPortal()
