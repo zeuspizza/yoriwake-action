@@ -68,7 +68,7 @@ asks for one.
 
 | Event | Flags | Saves the map |
 |---|---|---|
-| `push` to the default branch, `schedule` | selection off: the run records every test (`-Pyoriwake.isolatedCapture` with `isolated-capture: true`) | yes, when HEAD is the commit the run was started for |
+| `push` to the default branch, `schedule` | selection off: the run records every test (`-Pyoriwake.isolatedCapture` with `isolated-capture: true`, `-Pyoriwake.isolatedCaptureForks=<N>` added with `isolated-capture-forks`) | yes, when HEAD is the commit the run was started for |
 | `pull_request` | `-Pyoriwake.select -Pyoriwake.base=origin/<base> -Pyoriwake.trustedMaps=<list>`, or `-Pyoriwake.observe` in place of `select` with `observe: true`; `-Pyoriwake.fullRun` added when the pull request carries the `yoriwake:full-run` label | never |
 | `merge_group` | as on `pull_request`, with `-Pyoriwake.base=origin/<the queue's target branch>` and the label of the queued pull request | never |
 | any other (`pull_request_target`, `issue_comment`, `workflow_dispatch`, pushes to other branches) | selection off: the run records every test | never, and a warning names the event |
@@ -202,6 +202,7 @@ has the threat model.
 | `maven-args` | | More arguments for Maven, such as `--batch-mode`, as `gradle-args` is for Gradle; ignored on Gradle, with a warning. |
 | `observe` | `false` | On pull requests and merge queue runs, run every test and report what selection would have left out, instead of selecting. Each task's `observation.json` is uploaded as an artifact named after the commit and job. |
 | `isolated-capture` | `false` | Record the map with a fresh test JVM per test class on the runs that save it. Slower to record, narrower to select. |
+| `isolated-capture-forks` | | With `isolated-capture: true`, how many of those test JVMs may run at the same time: a count, or `cores` for the runner's processors. It shortens the recording and never lowers the build's own setting; other runs keep that setting. Off by default, since tests that share a database or a port can fail when they run at once. On Gradle a count above the runner's processors also needs `--max-workers=<N>` in `gradle-args`. See [Recording each test class in its own JVM](https://github.com/zeuspizza/yoriwake/blob/main/docs/reference.md#recording-each-test-class-in-its-own-jvm). |
 | `key` | | Added to the cache key. Required in a matrix (`strategy.job-total` above 1): without it a matrix job records every test and saves no map, since its legs would share one map. |
 | `working-directory` | `.` | The directory holding `gradlew`, or `pom.xml` and `mvnw` for Maven. |
 | `map-dir` | `<working-directory>/.gradle/yoriwake`; on Maven `<reactor root>/.yoriwake/yoriwake`, the reactor root being the nearest directory at or above the working directory that holds `.mvn`, else the working directory | The map directory to cache. Set it when the build uses `--project-cache-dir`, or `-f` names a POM elsewhere. |
@@ -284,6 +285,7 @@ leaves a run that records every test, and prints a warning that the job summary 
 | the event `<name>` neither selects nor saves a map | The workflow runs on an event other than `push`, `schedule`, `pull_request` or `merge_group`. |
 | a push to `<ref>`: ... is not the default branch | A push to another branch. Set `default-branch` if the repository's default is not the branch that should save. |
 | HEAD is ..., not the commit this run was started for | A step before the action checked out another commit, so the map is not saved under this commit. |
+| the `isolated-capture-forks` input is '`<value>`' | It is neither a count of 1 or more nor `cores`. The run records in isolation with the build's own number of test JVMs and saves the map. |
 | the trusted-map lookup did not finish | The step that looks up the default branch's digests failed or was skipped, so the list may not be its own. |
 | the trusted-map list has no file | The action's first step could not create it. |
 | the trusted-map list names no map: no run of the default branch vouched for the restored maps | Printed after one of the warnings below, which says why. |
