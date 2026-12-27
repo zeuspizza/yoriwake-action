@@ -5,6 +5,7 @@ plugin on its demo sample, so a change in what the plugin writes shows up here a
 """
 
 import hashlib
+import http.client
 import importlib.util
 import io
 import json
@@ -21,6 +22,7 @@ import urllib.parse
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -67,6 +69,19 @@ def pull_request(base="main", labels=()):
             "base": {"ref": base},
             "labels": [{"name": name} for name in labels],
         }
+    }
+
+
+def merge_group(target="main", number="12"):
+    return {
+        "action": "checks_requested",
+        "merge_group": {
+            "base_ref": f"refs/heads/{target}",
+            "base_sha": "b" * 40,
+            "head_ref": f"refs/heads/gh-readonly-queue/{target}/pr-{number}-{'b' * 40}",
+            "head_sha": "c" * 40,
+        },
+        "repository": {"default_branch": "main"},
     }
 
 
@@ -227,11 +242,75 @@ class ChooseFlags(unittest.TestCase):
 
     def test_every_other_event_records_saves_nothing_and_names_the_event(self):
         for event in ("pull_request_target", "issue_comment", "workflow_dispatch",
-                      "merge_group", "workflow_run"):
+                      "workflow_run"):
             decision = choose(event, push(), isolated_capture=True)
             self.assertEqual((decision.kind, decision.flags, decision.save),
                              ("record", OFF, False), event)
             self.assertIn(event, decision.warnings[0])
+
+    def test_a_merge_queue_run_selects_against_the_queue_s_target_and_saves_nothing(self):
+        for target in ("main", "release/1.x"):
+            decision = choose("merge_group", merge_group(target), isolated_capture=True,
+                              queued_labels=lambda payload: {"bug"})
+            self.assertEqual(decision.kind, "select")
+            self.assertEqual(decision.flags,
+                             ["-Pyoriwake.select", "-Pyoriwake.observe=false",
+                              f"-Pyoriwake.base=origin/{target}", TRUSTED])
+            self.assertFalse(decision.save)
+            self.assertEqual(decision.warnings, [])
+
+    def test_a_merge_queue_run_observes_instead_when_asked(self):
+        decision = choose("merge_group", merge_group(), observe=True,
+                          queued_labels=lambda payload: set())
+        self.assertEqual(decision.kind, "observe")
+        self.assertEqual(decision.flags[:2], ["-Pyoriwake.observe", "-Pyoriwake.select=false"])
+
+    def test_the_full_run_label_of_the_queued_pull_request_adds_the_full_run_flag(self):
+        decision = choose("merge_group", merge_group(),
+                          queued_labels=lambda payload: {"yoriwake:full-run"})
+        self.assertEqual(decision.flags[-1], "-Pyoriwake.fullRun")
+
+    def test_a_merge_queue_run_whose_labels_cannot_be_read_records_and_says_why(self):
+        def unread(payload):
+            raise ya.LabelsUnread("HTTP 500")
+        decision = choose("merge_group", merge_group(), queued_labels=unread)
+        self.assertEqual((decision.kind, decision.flags, decision.save), ("record", OFF, False))
+        self.assertIn("labels", decision.warnings[0])
+        self.assertIn("HTTP 500", decision.warnings[0])
+
+    def test_a_merge_queue_run_records_where_a_pull_request_does_without_asking_for_labels(self):
+        def never(payload):
+            self.fail("the labels were read for a run that records")
+        for overrides, why in (
+            ({"map_restored": False}, "no map"),
+            ({"history_ready": None}, "history"),
+            ({"trusted_ok": False}, "lookup"),
+            ({"trusted_listed": False}, "vouched"),
+            ({"trusted_list": "/a b/trusted.tsv"}, "whitespace"),
+            ({"job_total": 2}, "`key`"),
+            ({"gradle_args": "-Pyoriwake.select"}, "owns"),
+        ):
+            decision = choose("merge_group", merge_group(), queued_labels=never, **overrides)
+            self.assertEqual((decision.kind, decision.flags, decision.save),
+                             ("record", OFF, False), overrides)
+            self.assertIn(why, decision.warnings[0])
+
+    def test_a_merge_queue_run_without_a_target_branch_records(self):
+        for payload in ({}, None, {"merge_group": None}, {"merge_group": {"base_ref": None}},
+                        {"merge_group": {"base_ref": "main"}},
+                        {"merge_group": {"base_ref": "refs/tags/main"}},
+                        {"merge_group": {"base_ref": "refs/heads/-x"}}):
+            decision = choose("merge_group", payload)
+            self.assertEqual((decision.kind, decision.flags), ("record", OFF), payload)
+            self.assertIn("target branch", decision.warnings[0])
+
+    def test_the_queued_pull_request_is_read_from_the_entry_s_branch(self):
+        for target in ("main", "release/1.x", "team/pr-3-abc"):
+            self.assertEqual(ya.queued_pull_request(merge_group(target)), "12", target)
+        for head in ("refs/heads/main", "refs/heads/gh-readonly-queue/main/pr-x-abc",
+                     "refs/heads/gh-readonly-queue/main/pr-1-abc/../../x", None, 3):
+            self.assertIsNone(ya.queued_pull_request({"merge_group": {"head_ref": head}}), head)
+        self.assertIsNone(ya.queued_pull_request(None))
 
     def test_the_default_branch_s_run_ignores_preconditions_of_selection(self):
         decision = choose("push", push(), map_restored=False, history_ready=None)
@@ -277,6 +356,9 @@ class ChooseMavenFlags(unittest.TestCase):
             ("pull_request", pull_request(), {"job_total": 2}),
             ("pull_request", pull_request(), {"gradle_args": "-Pyoriwake.select"}),
             ("workflow_dispatch", push(), {}),
+            ("merge_group", merge_group(), {"queued_labels": lambda payload: set()}),
+            ("merge_group", merge_group(), {"queued_labels": lambda payload: {"yoriwake:full-run"}}),
+            ("merge_group", {}, {}),
         ]
         for event, payload, overrides in cases:
             gradle = choose(event, payload, **overrides)
@@ -347,6 +429,8 @@ class Repos:
         git(work, "checkout", "-q", "main")
         git(root, "clone", "-q", "--bare", str(work), str(self.origin))
         git(self.origin, "update-ref", "refs/pull/1/merge", self.merge)
+        self.queue_ref = f"gh-readonly-queue/main/pr-1-{self.main[-1]}"
+        git(self.origin, "update-ref", f"refs/heads/{self.queue_ref}", self.merge)
         git(self.origin, "config", "uploadpack.allowReachableSHA1InWant", "true")
         self.feature_tip = feature[-1]
 
@@ -368,6 +452,17 @@ class Repos:
             fetch.append(f"--depth={depth}")
         git(ws, *fetch, "origin", "+refs/pull/1/merge:refs/remotes/pull/1/merge")
         git(ws, "checkout", "-q", "--detach", "refs/remotes/pull/1/merge")
+        return ws
+
+
+    def merge_queue_checkout(self):
+        """What actions/checkout leaves for a merge queue run: the entry's branch, tracking its ref."""
+        ws = Path(tempfile.mkdtemp(dir=self.root))
+        remote = f"refs/remotes/origin/{self.queue_ref}"
+        git(ws, "init", "-q")
+        git(ws, "remote", "add", "origin", self.origin.as_uri())
+        git(ws, "fetch", "-q", "--no-tags", "--depth=1", "origin", f"+{self.merge}:{remote}")
+        git(ws, "checkout", "-q", "-B", self.queue_ref, remote)
         return ws
 
 
@@ -396,6 +491,14 @@ class Deepen(unittest.TestCase):
         self.assertEqual(history.steps, 2)
         self.assertEqual(git(ws, "rev-parse", "refs/remotes/origin/main"), self.repos.main[-1])
         self.assertEqual(git(ws, "rev-parse", "--is-shallow-repository"), "true")
+
+    def test_a_depth_one_merge_queue_checkout_reaches_the_target_branch(self):
+        ws = self.repos.merge_queue_checkout()
+        maps = write_map(ws, self.repos.main[-3])
+        history = ya.deepen("main", maps, ws)
+        self.assertTrue(history.ready, history.notes)
+        self.assertEqual(git(ws, "merge-base", "HEAD", "refs/remotes/origin/main"),
+                         self.repos.main[-1])
 
     def test_a_capture_commit_on_no_fetched_branch_unshallows_then_reports_not_ready(self):
         ws = self.repos.pull_request_checkout()
@@ -825,6 +928,74 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.outputs(), {"history-ready": "false"})
 
+    def test_deepen_fetches_the_target_branch_of_a_merge_queue_run(self):
+        repos = Repos(self.tmp)
+        ws = repos.merge_queue_checkout()
+        maps = write_map(ws, repos.main[-3])
+        result = self.run_helper("deepen", {
+            "GITHUB_EVENT_NAME": "merge_group",
+            "GITHUB_EVENT_PATH": self.payload(merge_group()),
+            "YORIWAKE_MAP_DIR": str(maps),
+        }, cwd=ws)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.outputs(), {"history-ready": "true"})
+
+    def queued_flags(self, github, payload=None):
+        self.out.write_text("")
+        (self.state / "trusted.tsv").write_text(f"test-7f007aca\t{'ab' * 32}\n")
+        result = self.run_helper("flags", {
+            "GITHUB_EVENT_NAME": "merge_group",
+            "GITHUB_EVENT_PATH": self.payload(payload or merge_group()),
+            "GITHUB_API_URL": f"http://127.0.0.1:{github.port}",
+            "GITHUB_REPOSITORY": "o/r",
+            "YORIWAKE_TOKEN": "secret-token",
+            "YORIWAKE_MAP_RESTORED": "true",
+            "YORIWAKE_HISTORY_READY": "true",
+            "YORIWAKE_TASKS": "test",
+            "YORIWAKE_TRUSTED_LIST": str(self.state / "trusted.tsv"),
+            "YORIWAKE_TRUSTED_OUTCOME": "success",
+        })
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return self.outputs(), result.stdout
+
+    def test_flags_reads_the_labels_of_the_queued_pull_request(self):
+        github = FakeGitHub()
+        self.addCleanup(github.close)
+        for labels, full_run in (([], False), (["yoriwake:full-run"], True)):
+            github.labels = {"12": labels}
+            outputs, _ = self.queued_flags(github)
+            self.assertEqual(outputs["kind"], "select")
+            self.assertIn("-Pyoriwake.base=origin/main", outputs["flags"])
+            self.assertEqual("-Pyoriwake.fullRun" in outputs["flags"], full_run)
+            self.assertEqual(github.requests[-1], ("/repos/o/r/pulls/12", "Bearer secret-token"))
+
+    def test_flags_records_when_the_queued_pull_request_s_labels_cannot_be_read(self):
+        github = FakeGitHub()
+        self.addCleanup(github.close)
+        path = "/repos/o/r/pulls/12"
+        for answer, why in ((403, "pull-requests: read"), (404, "pull-requests: read"),
+                            ((403, "API rate limit exceeded", {}), "rate limit"),
+                            (500, "HTTP 500"), ((200, "no labels here", {}), "labels")):
+            github.status = {path: answer}
+            outputs, printed = self.queued_flags(github)
+            self.assertEqual((outputs["kind"], outputs["flags"]), ("record", " ".join(OFF)), answer)
+            self.assertIn(why, printed)
+        nameless = merge_group()
+        nameless["merge_group"]["head_ref"] = "refs/heads/elsewhere"
+        outputs, printed = self.queued_flags(github, nameless)
+        self.assertEqual(outputs["kind"], "record")
+        self.assertIn("names no pull request", printed)
+
+    def test_an_answer_cut_short_or_without_a_list_of_labels_leaves_them_unread(self):
+        answers = ({"labels": None}, {"labels": [{}]}, http.client.IncompleteRead(b""))
+        for answer in answers:
+            with mock.patch.object(ya.GitHub, "json", side_effect=[answer]):
+                with self.assertRaises(ya.LabelsUnread, msg=str(answer)):
+                    ya.read_queued_labels(merge_group())
+
+    def test_the_flags_step_is_given_the_token_the_labels_are_read_with(self):
+        self.assertIn("        YORIWAKE_TOKEN: ${{ inputs.github-token }}", action_step("flags"))
+
     def test_summary_writes_the_step_summary_and_lists_staged_observations(self):
         maps = self.tmp / "maps"
         place(maps, "test-7f007aca", {"run": FIXTURES / "observed"})
@@ -941,6 +1112,7 @@ class FakeGitHub:
         self.runs = {}
         self.compare = {}  # head_sha -> status, compared against DEFAULT_SHA
         self.zips = {}
+        self.labels = {}  # pull request number -> label names
         self.status = {}  # path prefix -> status, or (status, message, headers), to answer instead
         self.requests = []
         fake = self
@@ -972,6 +1144,8 @@ class FakeGitHub:
                 if parts[:4] == ["repos", "o", "r", "actions"] and parts[4] == "runs":
                     run = fake.runs.get(parts[5])
                     return self.answer(200 if run else 404, run or {})
+                if parts[:4] == ["repos", "o", "r", "pulls"] and parts[4] in fake.labels:
+                    return self.answer(200, {"labels": [{"name": n} for n in fake.labels[parts[4]]]})
                 if path.startswith("/repos/o/r/git/ref/heads/"):
                     return self.answer(200, {"object": {"sha": DEFAULT_SHA, "type": "commit"}})
                 if parts[:4] == ["repos", "o", "r", "compare"]:
@@ -1246,7 +1420,17 @@ class Trusted(unittest.TestCase):
         self.assertIsNone(sent["/storage/1"])
         self.assertEqual(self.listed(), f"test-7f007aca\t{DIGEST}\n")
 
-    def test_an_event_other_than_a_pull_request_writes_an_empty_list_and_asks_nothing(self):
+    def test_a_merge_queue_run_lists_the_default_branch_s_artifact(self):
+        self.github.upload(1)
+        self.trusted(event="merge_group", payload=merge_group())
+        self.assertEqual(self.listed(), f"test-7f007aca\t{DIGEST}\n")
+
+    def test_a_merge_queue_run_s_own_upload_is_never_the_list(self):
+        self.github.upload(1, event="merge_group", branch=f"gh-readonly-queue/main/pr-12-{'b' * 40}")
+        self.trusted(event="merge_group", payload=merge_group())
+        self.assertEqual(self.listed(), "")
+
+    def test_an_event_that_does_not_select_writes_an_empty_list_and_asks_nothing(self):
         self.github.upload(1)
         self.trusted(event="push", payload={"ref": "refs/heads/main"})
         self.assertEqual(self.listed(), "")
@@ -2245,6 +2429,15 @@ class FailingTestsStep(unittest.TestCase):
     def classes(self, *names):
         return [{"name": f"dev.demo.{name}", "file": f"fixture/src/main/java/dev/demo/{name}.java"}
                 for name in names]
+
+    def test_a_merge_queue_run_lists_no_failing_tests(self):
+        repo = self.checkout()
+        data = last_run(failure(jupiter_id("AlphaTest"), "coverage", own=self.classes("Alpha")),
+                        mapCommit=self.recorded)
+        self.assertIn("1 test failed", self.summary(data, repo))
+        self.assertNotIn("AlphaTest", self.summary(
+            data, repo, GITHUB_EVENT_NAME="merge_group",
+            GITHUB_EVENT_PATH=self.payload(merge_group(), "queue.json")))
 
     def test_the_pull_request_s_changes_are_told_from_the_base_branch_s(self):
         repo = self.checkout()
