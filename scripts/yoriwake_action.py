@@ -3,16 +3,17 @@
 Seven subcommands, each run by one step of `action.yml` and each reading its facts from the
 environment:
 
-- `deepen`: fetch the pull request's base and deepen a shallow clone until selection has a base
-  the restored maps are related to. Answers `history-ready`.
-- `trusted`: on a pull request, write the trusted-map list from the digests a run of the default
-  branch uploaded for the restored cache entry; an empty list on anything it cannot establish.
+- `deepen`: fetch the base of the pull request or merge queue run and deepen a shallow clone until
+  selection has a base the restored maps are related to. Answers `history-ready`.
+- `trusted`: on a pull request or merge queue run, write the trusted-map list from the digests a
+  run of the default branch uploaded for the restored cache entry; an empty list on anything it
+  cannot establish.
 - `flags`: choose the run's yoriwake flags from the event, for Gradle or Maven. Answers `kind`,
   `flags` and `save`.
 - `summary`: write the job summary from the files this run's test tasks wrote, and stage each
   observation report for upload.
 - `digests`: on a run that saved the map, stage every map's digest for upload as the artifact a
-  pull request's `trusted` looks up. Answers `artifact-name`, `path` and `count`.
+  selecting run's `trusted` looks up. Answers `artifact-name`, `path` and `count`.
 - `stash` and `unstash`: move each task's `raw/` and `selection.tsv` out of the map directory
   before the save, and back after it.
 
@@ -24,6 +25,7 @@ read becomes a warning, never a selection flag.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -41,6 +43,10 @@ from pathlib import Path
 from typing import NamedTuple
 
 FULL_RUN_LABEL = "yoriwake:full-run"
+# The events whose runs may select; each has its base in `selection_base`.
+SELECTING_EVENTS = ("pull_request", "merge_group")
+# A merge queue entry's branch, `gh-readonly-queue/<target>/pr-<number>-<commit>`.
+QUEUED_PULL_REQUEST = re.compile(r"refs/heads/gh-readonly-queue/.+/pr-([1-9][0-9]*)-[0-9a-f]+")
 
 # The flags this action sets. One named in the action's inputs would change what runs without
 # the action knowing, so such a run records instead. The build step in action.yml drops the
@@ -87,6 +93,10 @@ class Decision(NamedTuple):
     warnings: list
 
 
+class LabelsUnread(Exception):
+    """Why the labels of a queued pull request are not known."""
+
+
 class History(NamedTuple):
     ready: bool
     steps: int
@@ -112,6 +122,32 @@ def pull_request_base(payload):
     return base if is_branch_name(base) else None
 
 
+def queue_target(payload):
+    """The branch a merge queue run's entry is to be merged into."""
+    try:
+        ref = payload["merge_group"]["base_ref"]
+    except (KeyError, TypeError):
+        return None
+    if not isinstance(ref, str) or not ref.startswith("refs/heads/"):
+        return None
+    target = ref[len("refs/heads/"):]
+    return target if is_branch_name(target) else None
+
+
+def selection_base(event, payload):
+    """The branch a run of a selecting event compares against, or None."""
+    return queue_target(payload) if event == "merge_group" else pull_request_base(payload)
+
+
+def queued_pull_request(payload):
+    """The number of the pull request a merge queue run's entry adds, as text, or None."""
+    try:
+        found = QUEUED_PULL_REQUEST.fullmatch(payload["merge_group"]["head_ref"])
+    except (KeyError, TypeError):
+        return None
+    return found.group(1) if found else None
+
+
 def labels(payload):
     try:
         return {label["name"] for label in payload["pull_request"]["labels"]}
@@ -127,8 +163,13 @@ def owned_flags(tasks: str, gradle_args: str, maven_args: str = "") -> list:
 
 def choose_flags(event, payload, *, observe, isolated_capture, default_branch, map_restored,
                  history_ready, job_total, key, tasks, gradle_args, trusted_list,
-                 trusted_listed, trusted_ok, maven_args="", tool="gradle") -> Decision:
-    """The run kind, its build flags, and whether the map may be saved, for one event."""
+                 trusted_listed, trusted_ok, maven_args="", tool="gradle",
+                 queued_labels=None) -> Decision:
+    """The run kind, its build flags, and whether the map may be saved, for one event.
+
+    `queued_labels` reads the labels of a merge queue entry's pull request, which that event does
+    not carry; it is called only once nothing else keeps the run from selecting.
+    """
     p = PREFIX[tool]
     unselected = off(tool)
     capture = unselected + ([f"{p}yoriwake.isolatedCapture"] if isolated_capture else [])
@@ -158,18 +199,20 @@ def choose_flags(event, payload, *, observe, isolated_capture, default_branch, m
         return Decision("record", unselected, False, [
             f"a push to {ref}: {why}, so this run records and saves no map"])
 
-    if event != "pull_request":
+    if event not in SELECTING_EVENTS:
         return Decision("record", unselected, False, [
             f"the event {event or '(none)'} neither selects nor saves a map: this run records. "
-            "The action selects on pull_request and saves on a push to the default branch "
-            "or a schedule"])
+            "The action selects on pull_request and merge_group and saves on a push to the "
+            "default branch or a schedule"])
 
     named = owned_flags(tasks, gradle_args, maven_args)
     if named:
         return record(f"the inputs name {' '.join(named)}; the action owns those flags")
-    base = pull_request_base(payload)
+    base = selection_base(event, payload)
     if base is None:
-        return record("the pull request's base branch could not be read from the event")
+        return record("the merge queue's target branch could not be read from the event"
+                      if event == "merge_group" else
+                      "the pull request's base branch could not be read from the event")
     if not map_restored:
         return record("no map was restored (a cache miss, or the restore failed)")
     if history_ready is not True:
@@ -191,6 +234,13 @@ def choose_flags(event, payload, *, observe, isolated_capture, default_branch, m
     if any(c.isspace() for c in trusted_list):
         return record(f"the trusted-map list's path holds whitespace: {trusted_list}")
 
+    asked = labels(payload)
+    if event == "merge_group":
+        try:
+            asked = queued_labels(payload)
+        except LabelsUnread as error:
+            return record(f"the labels of the queued pull request could not be read ({error})")
+
     if observe:
         flags = [f"{p}yoriwake.observe", f"{p}yoriwake.select=false"]
     else:
@@ -198,7 +248,7 @@ def choose_flags(event, payload, *, observe, isolated_capture, default_branch, m
     flags.append(f"{p}yoriwake.base=origin/{base}")
     # The plugin then narrows only from a map the list names.
     flags.append(f"{p}yoriwake.trustedMaps={trusted_list}")
-    if FULL_RUN_LABEL in labels(payload):
+    if FULL_RUN_LABEL in asked:
         flags.append(f"{p}yoriwake.fullRun")
     return Decision("observe" if observe else "select", flags, False, [])
 
@@ -1087,6 +1137,29 @@ def established(name: str) -> bool:
     return os.environ.get(name, "") == "true"
 
 
+def read_queued_labels(payload) -> set:
+    """The labels the queued pull request has now, or LabelsUnread."""
+    number = queued_pull_request(payload)
+    if number is None:
+        raise LabelsUnread("the event names no pull request")
+    github = GitHub(os.environ.get("GITHUB_API_URL", "https://api.github.com"),
+                    os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("YORIWAKE_TOKEN", ""))
+    try:
+        return {label["name"] for label in github.json(f"pulls/{number}")["labels"]}
+    except urllib.error.HTTPError as error:
+        if rate_limited(error):
+            why = f"GitHub's API rate limit, HTTP {error.code}"
+        elif error.code in (401, 403, 404):
+            # A private repository answers a token without the permission with either.
+            why = f"HTTP {error.code}; give the job `permissions: pull-requests: read`"
+        else:
+            why = f"HTTP {error.code}"
+        raise LabelsUnread(why) from error
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError, KeyError,
+            TypeError) as error:
+        raise LabelsUnread(str(error)) from error
+
+
 def run_flags():
     name, payload = event()
     try:
@@ -1109,6 +1182,7 @@ def run_flags():
         trusted_list=os.environ.get("YORIWAKE_TRUSTED_LIST", ""),
         trusted_listed=listed_any(os.environ.get("YORIWAKE_TRUSTED_LIST", "")),
         trusted_ok=os.environ.get("YORIWAKE_TRUSTED_OUTCOME") == "success",
+        queued_labels=read_queued_labels,
     )
     for message in decision.warnings:
         warn(message)
@@ -1119,11 +1193,11 @@ def run_flags():
 
 def run_deepen():
     name, payload = event()
-    if name != "pull_request":
+    if name not in SELECTING_EVENTS:
         return
     ready = False
     try:
-        base = pull_request_base(payload)
+        base = selection_base(name, payload)
         history = deepen(base, Path(os.environ.get("YORIWAKE_MAP_DIR", ".gradle/yoriwake")),
                          os.getcwd())
         for note in history.notes:
@@ -1155,7 +1229,7 @@ def run_trusted():
     target = Path(os.environ["YORIWAKE_TRUSTED_LIST"])
     write_list(target, [])
     name, payload = event()
-    if name != "pull_request":
+    if name not in SELECTING_EVENTS:
         return
     key = os.environ.get("YORIWAKE_MATCHED_KEY", "")
     if not key:
@@ -1203,8 +1277,8 @@ def run_trusted():
             warn(f"looking up the default branch's digests failed (HTTP {error.code}), so "
                  f"{records}")
         return
-    except (urllib.error.URLError, OSError, ValueError, KeyError, TypeError,
-            zipfile.BadZipFile) as error:
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError, KeyError,
+            TypeError, zipfile.BadZipFile) as error:
         warn(f"looking up the default branch's digests failed ({error}), so {records}")
         return
     write_list(target, lines)

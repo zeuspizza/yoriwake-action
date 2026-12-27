@@ -4,11 +4,11 @@ Turns on [yoriwake](https://github.com/zeuspizza/yoriwake) test selection in Git
 one step. It restores the coverage map from the cache, fetches the history selection needs, picks
 yoriwake's flags from the event, runs Gradle or Maven, and writes a job summary of what ran and
 what was skipped. Pushes to the default branch run every test and save the map; pull requests
-restore it and select.
+and [merge queue runs](#in-a-merge-queue) restore it and select.
 
 Nothing it does can skip a test on its own: it only passes flags, and the plugin decides. Every
-step of its own that fails, or cannot tell, leaves a run that records every test. A pull request
-narrows only from a map a run of the default branch recorded.
+step of its own that fails, or cannot tell, leaves a run that records every test. A pull request or
+merge queue run narrows only from a map a run of the default branch recorded.
 
 ## Usage
 
@@ -55,8 +55,8 @@ picks Maven when the working directory has a `pom.xml` and no `gradlew`:
           maven-args: --batch-mode
 ```
 
-The default checkout is enough: on a pull request the action fetches the base branch and deepens a
-shallow clone as far as it needs.
+The default checkout is enough: on a pull request or merge queue run the action fetches the
+base branch and deepens a shallow clone as far as it needs.
 
 Use the newest action release whose minor version is the plugin release your build applies: `v0.13.0`
 for plugin `0.13.0`. The cache key carries the map format of that plugin release, so an upgrade of both starts
@@ -70,7 +70,8 @@ asks for one.
 |---|---|---|
 | `push` to the default branch, `schedule` | selection off: the run records every test (`-Pyoriwake.isolatedCapture` with `isolated-capture: true`) | yes, when HEAD is the commit the run was started for |
 | `pull_request` | `-Pyoriwake.select -Pyoriwake.base=origin/<base> -Pyoriwake.trustedMaps=<list>`, or `-Pyoriwake.observe` in place of `select` with `observe: true`; `-Pyoriwake.fullRun` added when the pull request carries the `yoriwake:full-run` label | never |
-| any other (`pull_request_target`, `issue_comment`, `workflow_dispatch`, `merge_group`, pushes to other branches) | selection off: the run records every test | never, and a warning names the event |
+| `merge_group` | as on `pull_request`, with `-Pyoriwake.base=origin/<the queue's target branch>` and the label of the queued pull request | never |
+| any other (`pull_request_target`, `issue_comment`, `workflow_dispatch`, pushes to other branches) | selection off: the run records every test | never, and a warning names the event |
 
 On Maven the flags are the same, as user properties: `-Dyoriwake.select` for `-Pyoriwake.select`,
 and so on.
@@ -82,8 +83,8 @@ selecting one. On Maven, a flag the action sets, named in `MAVEN_ARGS` or the ne
 `.mvn/maven.config`, makes the run record every test, with a warning, and is taken out of
 `MAVEN_ARGS` for the run.
 
-A pull request selects only when a map was restored and the history is ready: the merge base with
-the base branch resolves, and every restored map's capture commit is on the base branch. Otherwise
+A pull request or merge queue run selects only when a map was restored and the history is ready: the
+merge base with the base branch resolves, and every restored map's capture commit is on the base branch. Otherwise
 it records every test.
 
 Events that run with the default branch's permissions but can check out pull request code
@@ -94,7 +95,42 @@ The label applies to the run it is present for. It must be on the pull request b
 starts, so subscribe to `labeled` as above; a re-run reuses the old event, so push again after
 adding it.
 
+## In a merge queue
+
+With `merge_group` among the workflow's events, a queue entry's run selects like a pull request's.
+Its change set reaches back to the commit the map was recorded at, so it holds the changes of every
+entry ahead of it too.
+
+```yaml
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  merge_group:
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read # on a private repository: the queued pull request's labels
+```
+
+- **Selecting there or running everything.** Selecting saves the queue's CI time. A test that
+  selection wrongly leaves out then fails on the default branch, after the merge, instead of
+  stopping it. To keep the queue as a gate that runs every test, and still select on pull requests,
+  list its branches in the build: `yoriwake { fullRunBranches.add("gh-readonly-queue/*") }`, or on
+  Maven `<fullRunBranches><branch>gh-readonly-queue/*</branch></fullRunBranches>`. It needs the
+  queue's branch checked out, which `actions/checkout` does unless its `ref` names a commit; the job
+  summary then says `full-run-branch`.
+- **The `yoriwake:full-run` label** is read from the pull request the entry adds, when its run
+  starts. The labels of the entries ahead count in their own runs only: with the queue's "Only
+  merge non-failing pull requests" off, a later entry's run can merge them although theirs failed.
+- **A queue for another branch than the default one** records every test, unless that branch holds
+  the commit the map was recorded at, as with a pull request to it.
+
 ## Which maps a pull request trusts
+
+A merge queue's run trusts the same maps, by the same lookup.
 
 A pull request's run can save a cache entry that its later runs restore before the default
 branch's, through a workflow or build edit it pushes and then reverts, which the final diff no
@@ -164,14 +200,14 @@ has the threat model.
 | `tasks` | `test` | The Gradle tasks, or the Maven goals and phases, to run, separated by spaces. |
 | `gradle-args` | | More arguments for Gradle, separated by spaces, without quoting; ignored on Maven, with a warning. Naming yoriwake's `select`, `observe`, `complement`, `fullRun`, `base` or `trustedMaps` here makes the run record every test: the action sets those. |
 | `maven-args` | | More arguments for Maven, such as `--batch-mode`, as `gradle-args` is for Gradle; ignored on Gradle, with a warning. |
-| `observe` | `false` | On pull requests, run every test and report what selection would have left out, instead of selecting. Each task's `observation.json` is uploaded as an artifact named after the commit and job. |
+| `observe` | `false` | On pull requests and merge queue runs, run every test and report what selection would have left out, instead of selecting. Each task's `observation.json` is uploaded as an artifact named after the commit and job. |
 | `isolated-capture` | `false` | Record the map with a fresh test JVM per test class on the runs that save it. Slower to record, narrower to select. |
 | `key` | | Added to the cache key. Required in a matrix (`strategy.job-total` above 1): without it a matrix job records every test and saves no map, since its legs would share one map. |
 | `working-directory` | `.` | The directory holding `gradlew`, or `pom.xml` and `mvnw` for Maven. |
 | `map-dir` | `<working-directory>/.gradle/yoriwake`; on Maven `<reactor root>/.yoriwake/yoriwake`, the reactor root being the nearest directory at or above the working directory that holds `.mvn`, else the working directory | The map directory to cache. Set it when the build uses `--project-cache-dir`, or `-f` names a POM elsewhere. |
-| `default-branch` | the repository's | The branch whose pushes record and save the map, and whose uploaded digests pull requests trust. |
-| `retention-days` | `90` | How many days the uploaded digests stay readable. A pull request restoring an entry whose digests expired records every test. The repository's retention limit caps it. |
-| `github-token` | `github.token` | Reads the uploaded digests on pull requests. Needs `actions: read`. |
+| `default-branch` | the repository's | The branch whose pushes record and save the map, and whose uploaded digests pull requests and merge queue runs trust. |
+| `retention-days` | `90` | How many days the uploaded digests stay readable. A pull request or merge queue run restoring an entry whose digests expired records every test. The repository's retention limit caps it. |
+| `github-token` | `github.token` | Reads the uploaded digests on pull requests and merge queue runs. Needs `actions: read`, and in a private repository's merge queue `pull-requests: read`. |
 
 The cache key is made of the runner OS, the workflow, the job, `key`, the map format and the
 commit; a restore falls back to the newest entry with the same prefix. Each job keeps its own maps.
@@ -185,7 +221,7 @@ leaves out, no map digest covers it, so it comes only from the run that wrote it
 | `run-kind` | `select`, `observe` or `record`: what the action asked the build for. |
 | `flags` | The yoriwake flags it passed. |
 | `map-restored` | `true` when a map was restored from the cache. |
-| `history-ready` | On a pull request with a restored map, `true` when selection has its base; otherwise empty. |
+| `history-ready` | On a pull request or merge queue run with a restored map, `true` when selection has its base; otherwise empty. |
 
 ## The job summary
 
@@ -207,6 +243,8 @@ the failing tests, each under one of these:
 | Failing before | It has no such link, or none could be checked (its line then says so), and it failed or was flaky in the default branch's map, which a run at the commit named saved. |
 | No link found | Neither. The test may be flaky, or the link is one yoriwake cannot see, such as through a configuration file: **the pull request can still be the cause**. Where every changed class it, or another test of its class, ran is in a file only the base branch changed, the line says so. |
 | Not placed | It cannot be told, and the line says why: the test is new or renamed, the run could not link every change to tests, or its map is not known to be one the default branch recorded. |
+
+A merge queue run lists none: its changes can be those of several pull requests.
 
 It changes nothing about the run: a red job stays red, and nothing is run again.
 
@@ -235,13 +273,15 @@ leaves a run that records every test, and prints a warning that the job summary 
 | no map was restored (a cache miss, or the restore failed) | The first run of a job, a new `key`, a new map format, an evicted entry, or a cache-service failure. Any directory left at `map-dir` is deleted before the build. The next push to the default branch saves a map. |
 | the history is not ready | No merge base with `origin/<base>`, even after deepening to the full history, or a restored map was captured at a commit that is not on the base branch (the base was rebased or force-pushed). Deepening goes 50 commits, then 500, then the whole history; `fetch-depth: 0` on checkout skips it. |
 | the pull request's base branch could not be read from the event | The event payload has no base branch, or not one git accepts. |
+| the merge queue's target branch could not be read from the event | The same, on a `merge_group` event. |
+| the labels of the queued pull request could not be read | On a merge queue run, the token lacks `pull-requests: read` on a private repository, or GitHub's API failed or refused. The run records rather than miss a requested full run. |
 | the event payload could not be read | The runner's event file is missing or not JSON. |
 | this job is one of N in a matrix and the `key` input is empty | Set `key` to something that tells the legs apart, such as `${{ matrix.java }}`. |
 | the inputs name `<flag>`; the action owns those flags | `tasks`, `gradle-args` or `maven-args` sets one of yoriwake's run flags. |
 | left out of the build command: `<flag>` | The same, as the build is started: those arguments are removed. |
 | the build's configuration names `<flag>` (`<source>`) | On Maven, `MAVEN_ARGS` or the nearest `.mvn/maven.config` sets one of yoriwake's run flags. |
 | the flags could not be chosen | The step choosing them failed. |
-| the event `<name>` neither selects nor saves a map | The workflow runs on an event other than `push`, `schedule` or `pull_request`. |
+| the event `<name>` neither selects nor saves a map | The workflow runs on an event other than `push`, `schedule`, `pull_request` or `merge_group`. |
 | a push to `<ref>`: ... is not the default branch | A push to another branch. Set `default-branch` if the repository's default is not the branch that should save. |
 | HEAD is ..., not the commit this run was started for | A step before the action checked out another commit, so the map is not saved under this commit. |
 | the trusted-map lookup did not finish | The step that looks up the default branch's digests failed or was skipped, so the list may not be its own. |
@@ -249,7 +289,7 @@ leaves a run that records every test, and prints a warning that the job summary 
 | the trusted-map list names no map: no run of the default branch vouched for the restored maps | Printed after one of the warnings below, which says why. |
 | the trusted-map list's path holds whitespace: `<path>` | The runner's temp directory has a space or another blank in it, which a self-hosted runner's work directory can. |
 
-Each of these leaves the trusted-map list empty, so the pull request records every test:
+Each of these leaves the trusted-map list empty, so the run records every test:
 
 | Warning | Cause |
 |---|---|
@@ -263,15 +303,15 @@ The plugin can still run everything on a run the action asked to select, for its
 usable map, a change it cannot see through, a requested full run); the summary's "Forced or
 declined" column names them, and `./gradlew yoriwakeExplainTest` (on Maven,
 `mvn test-compile yoriwake:explain`) explains them. One of them is a
-test JDK other than the one the map was recorded on, as after a runner image update: pull requests
-run every test until the next push to the default branch records on the new JDK.
+test JDK other than the one the map was recorded on, as after a runner image update: pull
+requests and merge queue runs run every test until the next push to the default branch records on the new JDK.
 
 ## What it never does
 
-- It never passes a selection flag on an event other than `pull_request`, without a restored map
-  and a ready history, or without a trusted-map list that names a map.
-- It never saves the map from a pull request, or from an event that can run pull request code with
-  the default branch's permissions.
+- It never passes a selection flag on an event other than `pull_request` and `merge_group`, without
+  a restored map and a ready history, or without a trusted-map list that names a map.
+- It never saves the map from a pull request or a merge queue run, or from an event that can run
+  pull request code with the default branch's permissions.
 - It never decides which tests run.
 - It never fails the job for a step of its own, besides an unknown `build-tool` value: running the
   other tool would hide the typo.
@@ -288,6 +328,9 @@ planted under `main`'s key, and records every test when its token lacks `actions
 permission warning on a private repository). A pull request before `main` has an entry warns and
 proves nothing. These jobs, and a dispatched run without `plugin-ref`, apply the plugin release
 `fixture/settings.gradle.kts` names.
+
+The narrowing and the crafted entry are also checked on `merge_group`, the queue's real event,
+whenever `main` has a merge queue. A dispatched run plays that event as well.
 
 The fixture also builds with Maven (`fixture/pom.xml`, the same sources and tests). A pull request
 runs the action on Maven under the real event on Linux and Windows, and a dispatched run's

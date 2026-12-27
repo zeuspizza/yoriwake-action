@@ -26,7 +26,8 @@ name: test
 # entry and narrows (`honest`) on the JDK that entry's key names, restores an entry it planted in
 # its own scope under main's key and runs everything as map-untrusted (`shadow`), and, with a
 # token lacking `actions: read` as a fork's can, records with the permission warning
-# (`no-actions-read`). They run the released
+# (`no-actions-read`). A merge queue run does what `honest` and `shadow` do, under the real
+# merge_group event, whenever `main` has a merge queue. They run the released
 # plugin the fixture names. A pull request opened before main has an entry warns and proves
 # nothing. A real fork pull request is the maintainer's one-time check (see the
 # README's "Its own tests"); this workflow does not open one.
@@ -36,6 +37,8 @@ on:
     paths-ignore: ['**.md']
   pull_request:
     paths-ignore: ['**.md']
+  merge_group:
+    types: [checks_requested]
   workflow_dispatch:
     inputs:
       plugin-ref:
@@ -161,8 +164,9 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      # The fixture at the pull request's base, so the change set is the mutation alone; the
-      # action under test, the pull request's, from pr/ (outside the Gradle build, so not a change).
+      # The fixture at the pull request's base, so the change set is the mutation alone (a queue
+      # entry's own commit is replaced below); the
+      # action under test, the change's own, from pr/ (outside the Gradle build, so not a change).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.base_ref || github.sha }}
@@ -189,9 +193,9 @@ jobs:
         run: echo "LOOKUP=yoriwake-$OS-$WORKFLOW-$GITHUB_JOB-$CASE-jdk" >> "$GITHUB_ENV"
 
       # Until a push to main saves this case's entry there is nothing to restore. The push's own
-      # check fails when it saves or uploads nothing, so a pull request only says so and stops.
+      # check fails when it saves or uploads nothing, so any other run only says so and stops.
       - id: main-entry
-        if: github.event_name == 'pull_request'
+        if: github.event_name != 'push'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -201,7 +205,7 @@ jobs:
           key: ${{ env.LOOKUP }}none
           restore-keys: ${{ env.LOOKUP }}
           lookup-only: true
-      - if: github.event_name == 'pull_request' && steps.main-entry.outputs.cache-matched-key == ''
+      - if: github.event_name != 'push' && steps.main-entry.outputs.cache-matched-key == ''
         run: echo "::warning title=provenance::no entry under $LOOKUP on main yet, so this run proves nothing"
       # An entry of another map format is no entry for this pull request's action. setup-java
       # reports a runner's preinstalled JDK as 21.0.13+9 and one it downloaded as 21.0.13+9.0.LTS,
@@ -227,6 +231,16 @@ jobs:
             3) echo "::warning title=provenance::main's newest entry, $MATCHED, is of another map format, so this run proves nothing" ;;
             *) exit "$status" ;;
           esac
+      # A queue entry's commit holds what the entries ahead changed, and a file changed outside the
+      # fixture's build runs every test. The commit main's entry was recorded at leaves the mutation
+      # alone, whatever is queued or not recorded yet. pr/ is untracked, so it stays.
+      - name: the fixture as main's entry recorded it
+        if: github.event_name == 'merge_group' && steps.recorded.outputs.jdk != ''
+        env:
+          MATCHED: ${{ steps.main-entry.outputs.cache-matched-key }}
+        run: |
+          git fetch --quiet --no-tags --depth=1 origin "${MATCHED##*-}"
+          git checkout --quiet --detach FETCH_HEAD
 
       - id: java
         uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
@@ -280,8 +294,10 @@ jobs:
       # digest covers other files than the last one's: main's newest entry and its trusted list
       # were recorded by the older plugin, so the new one runs every test, and the log says
       # "the trusted-map list was written by yoriwake ...". Nothing else may be red. Merge, wait
-      # for main's push run to record the map, then re-run this job: it must narrow and pass.
-      - name: check the pull request narrowed from main's map
+      # for main's push run to record the map, then re-run this job: it must narrow and pass. So a
+      # merge queue that requires this check cannot merge a release's pull request.
+      # The job summary sorts the failing tests of a pull request only.
+      - name: check the run narrowed from main's map
         if: steps.recorded.outputs.jdk != '' && matrix.case == 'honest'
         env:
           ACTION_OUTCOME: ${{ steps.honest.outcome }}
@@ -290,7 +306,8 @@ jobs:
           HISTORY_READY: ${{ steps.honest.outputs.history-ready }}
         run: >-
           python3 pr/.github/selftest.py check --outcome failure --kind select
-          --map-restored true --history-ready true --ran selected --broken --linked
+          --map-restored true --history-ready true --ran selected --broken
+          ${{ github.event_name == 'pull_request' && '--linked' || '' }}
 
       # Shadow: a crafted map saved in the pull request's own scope under main's key, as a
       # reverted workflow edit can. Its scope is searched first, the lookup lists main's honest
@@ -701,6 +718,34 @@ jobs:
         run: >-
           python3 .github/selftest.py check --outcome failure --kind select
           --map-restored true --history-ready true --ran all --broken --decline full-run-requested
+
+      # A merge queue entry: selects as the pull request does, against the queue's target. The
+      # change set of a queue's later entry is the plugin's to prove.
+      - if: ${{ !cancelled() }}
+        run: |
+          python3 .github/selftest.py reset
+          python3 .github/selftest.py payload merge_group "$BASE" "$RUNNER_TEMP/queue.json"
+          python3 .github/selftest.py mutate
+      - id: queue
+        if: ${{ !cancelled() }}
+        continue-on-error: true # the change breaks two tests
+        uses: ./
+        env:
+          YORIWAKE_EVENT_NAME: merge_group
+          YORIWAKE_EVENT_PATH: ${{ runner.temp }}/queue.json
+        with:
+          working-directory: fixture
+          key: ${{ env.KEY }}
+      - name: check the merge queue run selected, and ran every test the change breaks
+        if: ${{ !cancelled() }}
+        env:
+          ACTION_OUTCOME: ${{ steps.queue.outcome }}
+          RUN_KIND: ${{ steps.queue.outputs.run-kind }}
+          MAP_RESTORED: ${{ steps.queue.outputs.map-restored }}
+          HISTORY_READY: ${{ steps.queue.outputs.history-ready }}
+        run: >-
+          python3 .github/selftest.py check --outcome failure --kind select
+          --map-restored true --history-ready true --ran selected --broken
 
       # observe: every test runs, and the observation says what selection would have left out.
       - if: ${{ !cancelled() }}

@@ -30,8 +30,8 @@ inputs:
     default: ''
   observe:
     description: >-
-      On pull requests, run every test and report what selection would have left out, instead of
-      selecting.
+      On pull requests and merge queue runs, run every test and report what selection would have
+      left out, instead of selecting.
     default: 'false'
   isolated-capture:
     description: >-
@@ -58,13 +58,15 @@ inputs:
     default: ''
   retention-days:
     description: >-
-      Days the default branch's map digests stay readable. A pull request restoring an entry whose
-      digests expired records every test. GitHub caps it at the repository's retention limit.
+      Days the default branch's map digests stay readable. A pull request or merge queue run
+      restoring an entry whose digests expired records every test. GitHub caps it at the
+      repository's retention limit.
     default: '90'
   github-token:
     description: >-
-      Reads the digests the default branch's runs uploaded, on pull requests. Needs
-      `actions: read`.
+      Reads the digests the default branch's runs uploaded, on pull requests and merge queue runs.
+      Needs `actions: read`, and in a private repository's merge queue `pull-requests: read` for the
+      queued pull request's labels.
     default: ${{ github.token }}
 
 outputs:
@@ -79,8 +81,8 @@ outputs:
     value: ${{ steps.restore.outcome == 'success' && steps.restore.outputs.cache-matched-key != '' }}
   history-ready:
     description: >-
-      `true` when a pull request's base and the restored maps' capture commits were reachable;
-      empty when the run did not need them.
+      `true` when the base of a pull request or merge queue run and the restored maps' capture
+      commits were reachable; empty when the run did not need them.
     value: ${{ steps.deepen.outputs.history-ready }}
 
 runs:
@@ -255,6 +257,8 @@ runs:
         YORIWAKE_TOOL: ${{ steps.tool.outputs.tool }}
         YORIWAKE_TRUSTED_LIST: ${{ steps.setup.outputs.trusted-list }}
         YORIWAKE_TRUSTED_OUTCOME: ${{ steps.trusted.outcome }}
+        # Reads the labels of a merge queue entry's pull request.
+        YORIWAKE_TOKEN: ${{ inputs.github-token }}
       run: '"$PYTHON" "$GITHUB_ACTION_PATH/scripts/yoriwake_action.py" flags'
 
     - id: build
@@ -437,7 +441,7 @@ runs:
         YORIWAKE_MAP_DIR: ${{ steps.setup.outputs.map-dir }}
       run: '"$PYTHON" "$GITHUB_ACTION_PATH/scripts/yoriwake_action.py" unstash'
 
-    # The digests of what the save wrote, for pull requests to list. An exact-key hit saves
+    # The digests of what the save wrote, for selecting runs to list. An exact-key hit saves
     # nothing, so it uploads nothing: the entry already holds an earlier run's maps.
     - id: digests
       if: ${{ !cancelled() && steps.save.outcome == 'success' && steps.restore.outputs.cache-hit != 'true' }}
