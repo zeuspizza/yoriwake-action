@@ -550,8 +550,10 @@ jobs:
           working-directory: fixture
           key: ${{ env.KEY }}
           isolated-capture: true
+          isolated-capture-forks: 2
       - name: check the first push
         env:
+          FLAGS: ${{ steps.record.outputs.flags }}
           ACTION_OUTCOME: ${{ steps.record.outcome }}
           RUN_KIND: ${{ steps.record.outputs.run-kind }}
           MAP_RESTORED: ${{ steps.record.outputs.map-restored }}
@@ -559,6 +561,7 @@ jobs:
         run: |
           python3 .github/selftest.py check --outcome success --kind record \
             --map-restored false --history-ready '' --ran all
+          grep -qF -e '-Pyoriwake.isolatedCaptureForks=2' <<< "$FLAGS"
           count=$(gh api "repos/$GITHUB_REPOSITORY/actions/caches?key=$PREFIX$KEY-" --jq .total_count)
           echo "cache entries under $PREFIX$KEY-: $count"
           test "$count" -ge 1
@@ -932,8 +935,10 @@ jobs:
           maven-args: --batch-mode
           key: ${{ env.KEY }}
           isolated-capture: true
+          isolated-capture-forks: 2
       - name: check the first push
         env:
+          FLAGS: ${{ steps.record.outputs.flags }}
           ACTION_OUTCOME: ${{ steps.record.outcome }}
           RUN_KIND: ${{ steps.record.outputs.run-kind }}
           MAP_RESTORED: ${{ steps.record.outputs.map-restored }}
@@ -941,6 +946,7 @@ jobs:
         run: |
           python3 .github/selftest.py check --outcome success --kind record \
             --map-restored false --history-ready '' --ran all
+          grep -qF -e '-Dyoriwake.isolatedCaptureForks=2' <<< "$FLAGS"
           count=$(gh api "repos/$GITHUB_REPOSITORY/actions/caches?key=$PREFIX$KEY-" --jq .total_count)
           echo "cache entries under $PREFIX$KEY-: $count"
           test "$count" -ge 1

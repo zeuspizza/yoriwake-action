@@ -48,6 +48,7 @@ def choose(event, payload=None, **overrides):
     facts = dict(
         observe=False,
         isolated_capture=False,
+        isolated_capture_forks="",
         default_branch="",
         map_restored=True,
         history_ready=True,
@@ -104,6 +105,52 @@ class ChooseFlags(unittest.TestCase):
         decision = choose("schedule", {"schedule": "0 3 * * *"}, isolated_capture=True)
         self.assertEqual((decision.kind, decision.flags, decision.save),
                          ("record", [*OFF, "-Pyoriwake.isolatedCapture"], True))
+
+    def test_a_saving_run_passes_the_forks_beside_isolated_capture(self):
+        for value, passed in (("4", "4"), ("04", "4"), ("2147483647", "2147483647"),
+                              ("cores", "cores"), ("CORES", "cores")):
+            for event, payload in (("push", push()), ("schedule", {})):
+                decision = choose(event, payload, isolated_capture=True,
+                                  isolated_capture_forks=value)
+                self.assertEqual(decision.flags,
+                                 [*OFF, "-Pyoriwake.isolatedCapture",
+                                  f"-Pyoriwake.isolatedCaptureForks={passed}"], (event, value))
+                self.assertEqual((decision.save, decision.warnings), (True, []), (event, value))
+
+    def test_forks_that_are_no_plain_count_are_left_out_with_a_warning(self):
+        for value in ("0", "00", "-1", "+4", "two", "4 cores", "4.0", "2147483648", "9" * 5000,
+                      "\u0664", "4\n4"):
+            for event, payload in (("push", push()), ("schedule", {})):
+                decision = choose(event, payload, isolated_capture=True,
+                                  isolated_capture_forks=value)
+                self.assertEqual((decision.kind, decision.flags, decision.save),
+                                 ("record", [*OFF, "-Pyoriwake.isolatedCapture"], True), value)
+                self.assertEqual(len(decision.warnings), 1, value)
+                self.assertIn(f"`isolated-capture-forks` input is '{value}'", decision.warnings[0])
+
+    def test_the_forks_do_nothing_without_isolated_capture(self):
+        for value in ("4", "two"):
+            decision = choose("push", push(), isolated_capture_forks=value)
+            self.assertEqual((decision.flags, decision.save, decision.warnings), (OFF, True, []))
+
+    def test_the_forks_reach_no_run_that_saves_nothing(self):
+        for event, payload, overrides in (
+            ("pull_request", pull_request(), {}),
+            ("pull_request", pull_request(), {"observe": True}),
+            ("pull_request", pull_request(), {"map_restored": False}),
+            ("pull_request", pull_request(), {"history_ready": None}),
+            ("pull_request", pull_request(), {"trusted_ok": False}),
+            ("merge_group", merge_group(), {"queued_labels": lambda payload: set()}),
+            ("push", push(ref="refs/heads/feature/x"), {}),
+            ("push", push(), {"job_total": 2}),
+            ("workflow_dispatch", push(), {}),
+        ):
+            for value in ("4", "two"):
+                without = choose(event, payload, isolated_capture=True, **overrides)
+                self.assertFalse(without.save)
+                self.assertEqual(choose(event, payload, isolated_capture=True,
+                                        isolated_capture_forks=value, **overrides),
+                                 without, (event, overrides, value))
 
     def test_the_default_branch_input_wins_over_the_payload(self):
         decision = choose("push", push(ref="refs/heads/trunk", default="main"),
@@ -341,6 +388,8 @@ class ChooseMavenFlags(unittest.TestCase):
         cases = [
             ("push", push(), {}),
             ("push", push(), {"isolated_capture": True}),
+            ("push", push(), {"isolated_capture": True, "isolated_capture_forks": "4"}),
+            ("push", push(), {"isolated_capture": True, "isolated_capture_forks": "two"}),
             ("push", push(ref="refs/heads/feature/x"), {}),
             ("push", {"ref": "refs/heads/main"}, {}),
             ("schedule", {}, {"isolated_capture": True}),
@@ -837,6 +886,24 @@ class CommandLine(unittest.TestCase):
             outputs = self.outputs()
             self.assertEqual(outputs["kind"], kind, maven_args)
             self.assertTrue(outputs["flags"].startswith("-Dyoriwake.select"), outputs)
+
+    def test_flags_passes_the_forks_input_and_reports_one_it_leaves_out(self):
+        self.assertIn("        YORIWAKE_ISOLATED_CAPTURE_FORKS: ${{ inputs.isolated-capture-forks }}",
+                      action_step("flags"))
+        isolated = " ".join([*OFF, "-Pyoriwake.isolatedCapture"])
+        for value, flags, warns in ((" 2 ", f"{isolated} -Pyoriwake.isolatedCaptureForks=2", False),
+                                    ("", isolated, False), ("  ", isolated, False),
+                                    ("two", isolated, True)):
+            self.out.write_text("")
+            result = self.run_helper("flags", {
+                "GITHUB_EVENT_NAME": "push",
+                "GITHUB_EVENT_PATH": self.payload(push()),
+                "YORIWAKE_ISOLATED_CAPTURE": "true",
+                "YORIWAKE_ISOLATED_CAPTURE_FORKS": value,
+            })
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.outputs(), {"kind": "record", "flags": flags, "save": "true"})
+            self.assertEqual("::warning" in result.stdout, warns, value)
 
     def test_an_overriding_event_is_read_before_the_runner_s(self):
         result = self.run_helper("flags", {

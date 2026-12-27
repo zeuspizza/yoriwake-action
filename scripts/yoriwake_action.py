@@ -161,10 +161,18 @@ def owned_flags(tasks: str, gradle_args: str, maven_args: str = "") -> list:
     return [token for token in words if OWNED_FLAG.search(token)]
 
 
+def capture_forks(value: str):
+    """`value` as the plugin takes it, a positive 32-bit count or `cores`; None for any other."""
+    if value.lower() == "cores":
+        return "cores"
+    count = re.fullmatch(r"0*([1-9][0-9]{0,9})", value)
+    return count[1] if count and int(count[1]) < 1 << 31 else None
+
+
 def choose_flags(event, payload, *, observe, isolated_capture, default_branch, map_restored,
                  history_ready, job_total, key, tasks, gradle_args, trusted_list,
                  trusted_listed, trusted_ok, maven_args="", tool="gradle",
-                 queued_labels=None) -> Decision:
+                 queued_labels=None, isolated_capture_forks="") -> Decision:
     """The run kind, its build flags, and whether the map may be saved, for one event.
 
     `queued_labels` reads the labels of a merge queue entry's pull request, which that event does
@@ -172,7 +180,16 @@ def choose_flags(event, payload, *, observe, isolated_capture, default_branch, m
     """
     p = PREFIX[tool]
     unselected = off(tool)
-    capture = unselected + ([f"{p}yoriwake.isolatedCapture"] if isolated_capture else [])
+    capture, dropped = list(unselected), []
+    if isolated_capture:
+        capture.append(f"{p}yoriwake.isolatedCapture")
+        forks = capture_forks(isolated_capture_forks)
+        if forks:
+            capture.append(f"{p}yoriwake.isolatedCaptureForks={forks}")
+        elif isolated_capture_forks:
+            # The plugin fails the build on a value it cannot read; the action never does.
+            dropped.append(f"the `isolated-capture-forks` input is '{isolated_capture_forks}'; it "
+                           "takes a count of 1 or more, or `cores`, so this run records without it")
 
     def record(why):
         return Decision("record", unselected, False, [f"{why}, so this run records every test"])
@@ -183,7 +200,7 @@ def choose_flags(event, payload, *, observe, isolated_capture, default_branch, m
                       "so its legs would share one map")
 
     if event == "schedule":
-        return Decision("record", capture, True, [])
+        return Decision("record", capture, True, dropped)
 
     if event == "push":
         ref = payload.get("ref") if isinstance(payload, dict) else None
@@ -191,7 +208,7 @@ def choose_flags(event, payload, *, observe, isolated_capture, default_branch, m
         if not default and isinstance(payload, dict):
             default = (payload.get("repository") or {}).get("default_branch") or ""
         if default and ref == f"refs/heads/{default}":
-            return Decision("record", capture, True, [])
+            return Decision("record", capture, True, dropped)
         if not default:
             why = "the default branch is unknown (set the `default-branch` input)"
         else:
@@ -1170,6 +1187,7 @@ def run_flags():
         name, payload,
         observe=established("YORIWAKE_OBSERVE"),
         isolated_capture=established("YORIWAKE_ISOLATED_CAPTURE"),
+        isolated_capture_forks=os.environ.get("YORIWAKE_ISOLATED_CAPTURE_FORKS", "").strip(),
         default_branch=os.environ.get("YORIWAKE_DEFAULT_BRANCH", "").strip(),
         map_restored=established("YORIWAKE_MAP_RESTORED"),
         history_ready=True if established("YORIWAKE_HISTORY_READY") else None,

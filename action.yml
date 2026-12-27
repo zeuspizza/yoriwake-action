@@ -38,6 +38,12 @@ inputs:
       Record the map with a fresh test JVM per test class on the runs that save it (pushes to the
       default branch and schedules).
     default: 'false'
+  isolated-capture-forks:
+    description: >-
+      With `isolated-capture`, how many of those test JVMs may run at the same time: a count, or
+      `cores` for the runner's processors. Never fewer than the build's own setting. Off by default,
+      since tests that share a database or a port can fail when they run at once.
+    default: ''
   key:
     description: >-
       Added to the cache key. Required in a matrix, so each leg keeps its own map; without it a
@@ -246,6 +252,7 @@ runs:
         YORIWAKE_STATE: ${{ steps.setup.outputs.state }}
         YORIWAKE_OBSERVE: ${{ inputs.observe }}
         YORIWAKE_ISOLATED_CAPTURE: ${{ inputs.isolated-capture }}
+        YORIWAKE_ISOLATED_CAPTURE_FORKS: ${{ inputs.isolated-capture-forks }}
         YORIWAKE_DEFAULT_BRANCH: ${{ inputs.default-branch }}
         YORIWAKE_MAP_RESTORED: ${{ steps.restore.outcome == 'success' && steps.restore.outputs.cache-matched-key != '' }}
         YORIWAKE_HISTORY_READY: ${{ steps.deepen.outcome == 'success' && steps.deepen.outputs.history-ready || '' }}
