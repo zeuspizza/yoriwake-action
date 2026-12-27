@@ -1,7 +1,8 @@
 name: codeql
 
-# CodeQL code scanning of the workflows and action.yml, the Python scripts and the demo build's Java
-# sources, with its results in the repository's Security tab.
+# CodeQL code scanning of the workflows and action.yml and of the Python scripts, with its results in
+# the repository's Security tab. Not of the Java in fixture/: it is the demo build these workflows
+# test the action against, and no user of the action runs it.
 #
 # Only a push to main that changes more than Markdown runs it, never a pull request: a pull
 # request's checks already fill the runners a public repository gets at once, and the push that
@@ -29,10 +30,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Nothing here needs a build: the Java is the demo build's, analysed from source. The repo
-        # holds no Kotlin sources (its two .kts files are build scripts).
+        # Neither needs a build.
         include:
-          - language: java-kotlin
           - language: python
           - language: actions
     steps:
