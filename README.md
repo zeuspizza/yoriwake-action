@@ -106,6 +106,19 @@ The label applies to the run it is present for. It must be on the pull request b
 starts, so subscribe to `labeled` as above; a re-run reuses the old event, so push again after
 adding it.
 
+## When to record in isolation
+
+Not in every build, and not on pull requests: with `isolated-capture: true` the runs that save the map
+record in isolation, and pull requests and merge queue runs use their map.
+
+- **On each push to the default branch**, when the extra recording time is acceptable. Recording took
+  3.48 times as long (median of 36 Gradle projects, 2 or 4 test JVMs at a time; one at a time takes longer).
+- **Do not turn it on for the nightly run alone, for now.** Every push to the default branch saves a map too, and pull requests restore
+  the newest: with the input on for the `schedule` alone, the next push's map takes the nightly one's place.
+  At a commit whose map a push has already saved, the nightly run saves nothing.
+- **In the job that also runs on pull requests,** not in a recording job of its own: a map is restored only by
+  the workflow, job and `key` that saved it.
+
 ## In a merge queue
 
 With `merge_group` among the workflow's events, a queue entry's run selects like a pull request's.
@@ -212,7 +225,7 @@ has the threat model.
 | `gradle-args` | | More arguments for Gradle, separated by spaces, without quoting; ignored on Maven, with a warning. Naming yoriwake's `select`, `observe`, `complement`, `fullRun`, `base` or `trustedMaps` here makes the run record every test: the action sets those. |
 | `maven-args` | | More arguments for Maven, such as `--batch-mode`, as `gradle-args` is for Gradle; ignored on Gradle, with a warning. |
 | `observe` | `false` | On pull requests and merge queue runs, run every test and report what selection would have left out, instead of selecting. Each task's `observation.json` is uploaded as an artifact named after the commit and job. |
-| `isolated-capture` | `false` | Record the map with a fresh test JVM per test class on the runs that save it. Slower to record, narrower to select. |
+| `isolated-capture` | `false` | Record the map with a fresh test JVM per test class on the runs that save it. Narrower to select, but `true` makes every push to the default branch, and every schedule, slower: [when to record in isolation](#when-to-record-in-isolation). |
 | `isolated-capture-forks` | | With `isolated-capture: true`, how many of those test JVMs may run at the same time: a count, or `cores` for the runner's processors. It shortens the recording and never lowers the build's own setting; other runs keep that setting. Off by default, since tests that share a database or a port can fail when they run at once. On Gradle a count above the runner's processors also needs `--max-workers=<N>` in `gradle-args`. See [Recording each test class in its own JVM](https://github.com/zeuspizza/yoriwake/blob/main/docs/reference.md#recording-each-test-class-in-its-own-jvm). |
 | `key` | | Added to the cache key. Required in a matrix (`strategy.job-total` above 1): without it a matrix job records every test and saves no map, since its legs would share one map. |
 | `working-directory` | `.` | The directory holding `gradlew`, or `pom.xml` and `mvnw` for Maven. |

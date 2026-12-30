@@ -35,8 +35,9 @@ inputs:
     default: 'false'
   isolated-capture:
     description: >-
-      Record the map with a fresh test JVM per test class on the runs that save it (pushes to the
-      default branch and schedules).
+      Record the map with a fresh test JVM per test class on the runs that save it. `true` makes
+      every push to the default branch, and every schedule, slower; pull requests never record this
+      way, they use the map.
     default: 'false'
   isolated-capture-forks:
     description: >-
