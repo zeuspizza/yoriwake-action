@@ -631,9 +631,10 @@ class RefusedFetch(unittest.TestCase):
             message = answers.pop(0) if answers else None
             return real(cwd, *args) if message is None else (128, message)
 
-        with mock.patch.object(ya, "_git", fake), mock.patch.object(ya.time, "sleep") as sleep:
+        # The script's own `time` only: subprocess also calls time.sleep while it waits for git.
+        with mock.patch.object(ya, "_git", fake), mock.patch.object(ya, "time") as clock:
             history = ya.deepen(base, maps, ws)
-        self.waits = [call.args[0] for call in sleep.call_args_list]
+        self.waits = [call.args[0] for call in clock.sleep.call_args_list]
         return history
 
     def test_a_fetch_refused_once_is_repeated_and_noted(self):
