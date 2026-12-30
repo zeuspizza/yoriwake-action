@@ -1,7 +1,7 @@
 name: yoriwake
 description: >-
-  Runs only the Gradle or Maven tests a change can reach, with yoriwake: caches the coverage map
-  and picks the flags per event.
+  Stop running every test on every pull request: runs only the Gradle or Maven tests a change can
+  affect, with yoriwake.
 author: zeuspizza
 branding:
   icon: filter
