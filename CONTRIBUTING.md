@@ -14,6 +14,7 @@ Run locally, as the `helper` job of `.github/workflows/test.yml` does:
 ```bash
 python3 scripts/test_yoriwake_action.py
 python3 .github/test_check_map_format.py
+python3 .github/test_repeat.py
 ```
 
 On a pull request, `test.yml` also runs the Action on the real event against the demo build in

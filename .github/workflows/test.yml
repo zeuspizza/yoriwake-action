@@ -81,6 +81,7 @@ jobs:
           persist-credentials: false
       - run: python3 scripts/test_yoriwake_action.py
       - run: python3 .github/test_check_map_format.py
+      - run: python3 .github/test_repeat.py
       # Every workflow's lint, shellcheck over each run script included: a finding fails the job.
       # Both pinned and checksum-checked, so a runner-image update cannot turn every pull request red.
       - name: actionlint

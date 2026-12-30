@@ -34,6 +34,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -67,6 +68,20 @@ def off(tool: str = "gradle") -> list:
 
 # Deepening steps for a shallow clone, after the base's own tip: commits from each tip, then all.
 DEPTHS = (1, 50, 500, None)
+FETCH_REPEAT_SECONDS = 15
+# What git says when the server refused for now or the connection broke. A 403 is also a missing
+# permission's answer, which git's message does not tell apart. The lookahead leaves out a fetch
+# this script itself ended: git was killed, and its lock file would fail the second one.
+REFUSED_FETCH = re.compile(
+    r"returned error: (?:403|429|5\d\d)\b|HTTP (?:403|429|5\d\d)\b"
+    r"|timed out(?! after \d+ seconds)|too slow|could(?: not|n't) connect"
+    r"|connection (?:was )?(?:reset|closed|aborted)|not closed cleanly|empty reply from server"
+    r"|early EOF|hung up unexpectedly|unexpected disconnect|SSL_ERROR_SYSCALL|SSL_read|recv error",
+    re.IGNORECASE)
+# These can come with a closed connection, and no second fetch finds what is not there.
+MISSING_ON_REMOTE = re.compile(
+    r"couldn't find remote ref|not our ref|unadvertised object|repository .*not found",
+    re.IGNORECASE)
 
 # The trusted-map list: the digests a run of the default branch uploaded, as an artifact named
 # from the cache key it saved (keys hold characters artifact names reject).
@@ -101,6 +116,7 @@ class History(NamedTuple):
     ready: bool
     steps: int
     notes: list
+    repeats: tuple = ()  # the notes on fetches that were tried again
 
 
 def is_branch_name(name) -> bool:
@@ -301,9 +317,9 @@ def deepen(base, map_dir, cwd) -> History:
 
     Ready when HEAD and origin/<base> have a merge base and every restored map's capture commit
     is an ancestor of origin/<base>. A shallow clone deepens both tips in steps, then
-    unshallows; a full clone fetches the base once.
+    unshallows; a full clone fetches the base once. A refused fetch is tried once more.
     """
-    notes = []
+    notes, repeats = [], []
     if not is_branch_name(base):
         return History(False, 0, [f"the base {base!r} is not a branch name"])
     code, shallow = _git(cwd, "rev-parse", "--is-shallow-repository")
@@ -315,6 +331,17 @@ def deepen(base, map_dir, cwd) -> History:
     remote = f"refs/remotes/origin/{base}"
     refspec = f"+refs/heads/{base}:{remote}"
     stamps = capture_stamps(Path(map_dir))
+
+    def fetch(options, wanted, what):
+        command = ("fetch", "--no-tags", "--quiet", *options, "origin", wanted)
+        code, out = _git(cwd, *command)
+        if code != 0 and REFUSED_FETCH.search(out) and not MISSING_ON_REMOTE.search(out):
+            repeats.append(f"fetching {what} from origin was refused and tried again after "
+                           f"{FETCH_REPEAT_SECONDS} seconds: {' '.join(out.split())}")
+            notes.append(repeats[-1])
+            time.sleep(FETCH_REPEAT_SECONDS)
+            code, out = _git(cwd, *command)
+        return code, out
 
     def ready():
         code, _ = _git(cwd, "merge-base", "HEAD", remote)
@@ -340,21 +367,21 @@ def deepen(base, map_dir, cwd) -> History:
             options = ["--unshallow"]
         else:
             options = [f"--depth={depth}"]
-        code, out = _git(cwd, "fetch", "--no-tags", "--quiet", *options, "origin", refspec)
+        code, out = fetch(options, refspec, base)
         if code != 0:
             notes.append(f"fetching {base} from origin failed: {out}")
-            return History(False, step, notes)
+            return History(False, step, notes, tuple(repeats))
         if depth not in ("full", 1):
             # HEAD may be a merge commit no branch holds, so its own history is fetched by id.
-            code, out = _git(cwd, "fetch", "--no-tags", "--quiet", *options, "origin", head)
+            code, out = fetch(options, head, "HEAD")
             if code != 0:
                 notes.append(f"deepening HEAD failed: {out}")
         missing = ready()
         if missing is None:
             notes.append(f"history ready after step {step}")
-            return History(True, step, notes)
+            return History(True, step, notes, tuple(repeats))
         notes.append(f"step {step}: {missing}")
-    return History(False, step, notes)
+    return History(False, step, notes, tuple(repeats))
 
 
 # --- the trusted-map list ------------------------------------------------------------------------
@@ -1220,6 +1247,8 @@ def run_deepen():
                          os.getcwd())
         for note in history.notes:
             print(f"yoriwake: {note}")
+        for repeat in history.repeats:
+            warn(repeat)
         ready = history.ready
     finally:
         set_outputs(history_ready="true" if ready else "false")

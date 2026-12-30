@@ -1,0 +1,32 @@
+name: repeat
+
+# Starts a `test` run's failed jobs again when one of them never got a runner, which happens to
+# macOS jobs when GitHub has none free. `.github/repeat.py` holds the rule. A red test alone is
+# never repeated.
+#
+# workflow_run gives this job a token that can write, also after a fork's pull request. So it runs
+# the default branch's code only, and takes no artifact and no code from the run it looks at.
+on:
+  workflow_run:
+    workflows: [test]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+
+jobs:
+  repeat:
+    if: github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: python3 .github/repeat.py "$RUN" "$ATTEMPT"
