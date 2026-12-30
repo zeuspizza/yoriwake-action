@@ -1,7 +1,18 @@
 # yoriwake-action
 
-Turns on [yoriwake](https://github.com/zeuspizza/yoriwake) test selection in GitHub Actions with
-one step. It restores the coverage map from the cache, fetches the history selection needs, picks
+**Stop running every test on every pull request.** One step for Gradle and Maven builds that use
+[yoriwake](https://github.com/zeuspizza/yoriwake): your main branch records which code each test
+runs, and a pull request runs only the tests its change can affect. If yoriwake cannot tell, it runs
+the whole suite and says why.
+
+With the default settings, most changes still run every test. With the opt-in
+[`isolated-capture`](#inputs), the median of 13 generated edits in Spring Boot's core module skipped
+87% of its 3,834 tests; over all 36 projects measured it was about half
+([every project](https://github.com/zeuspizza/yoriwake/blob/main/docs/results.md)). With it every
+push to the main branch records that way, which took 3.5 times as long (median, up to 4 test JVMs
+at once; one at a time takes longer).
+
+The step restores the coverage map from the cache, fetches the history selection needs, picks
 yoriwake's flags from the event, runs Gradle or Maven, and writes a job summary of what ran and
 what was skipped. Pushes to the default branch run every test and save the map; pull requests
 and [merge queue runs](#in-a-merge-queue) restore it and select.
