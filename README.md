@@ -108,14 +108,16 @@ adding it.
 
 ## When to record in isolation
 
-Not on every commit, and not on pull requests: with `isolated-capture: true` the runs that save the map
+Not in every build, and not on pull requests: with `isolated-capture: true` the runs that save the map
 record in isolation, and pull requests and merge queue runs use their map.
 
 - **On each push to the default branch**, when the extra recording time is acceptable. Recording took
   3.48 times as long (median of 36 Gradle projects, 2 or 4 test JVMs at a time; one at a time takes longer).
-- **Not only nightly, for now.** Every push to the default branch saves a map too, and pull requests restore
+- **Do not turn it on for the nightly run alone, for now.** Every push to the default branch saves a map too, and pull requests restore
   the newest: with the input on for the `schedule` alone, the next push's map takes the nightly one's place.
   At a commit whose map a push has already saved, the nightly run saves nothing.
+- **In the job that also runs on pull requests,** not in a recording job of its own: a map is restored only by
+  the workflow, job and `key` that saved it.
 
 ## In a merge queue
 
