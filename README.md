@@ -296,7 +296,7 @@ leaves a run that records every test, and prints a warning that the job summary 
 |---|---|
 | no Python 3.8 or later on this runner | The runner has no `python3` or `python` of that version. Nothing but the build runs. |
 | no map was restored (a cache miss, or the restore failed) | The first run of a job, a new `key`, a new map format, an evicted entry, or a cache-service failure. Any directory left at `map-dir` is deleted before the build. The next push to the default branch saves a map. |
-| the history is not ready | No merge base with `origin/<base>`, even after deepening to the full history, or a restored map was captured at a commit that is not on the base branch (the base was rebased or force-pushed). Deepening goes 50 commits, then 500, then the whole history; `fetch-depth: 0` on checkout skips it. |
+| the history is not ready | No merge base with `origin/<base>`, even after deepening to the full history, or a restored map was captured at a commit that is not on the base branch (the base was rebased or force-pushed). Deepening goes 50 commits, then 500, then the whole history; `fetch-depth: 0` on checkout skips it. A fetch GitHub refuses (403, 429, 5xx) or that loses its connection is tried once more after 15 seconds, with a warning of its own. |
 | the pull request's base branch could not be read from the event | The event payload has no base branch, or not one git accepts. |
 | the merge queue's target branch could not be read from the event | The same, on a `merge_group` event. |
 | the labels of the queued pull request could not be read | On a merge queue run, the token lacks `pull-requests: read` on a private repository, or GitHub's API failed or refused. The run records rather than miss a requested full run. |
@@ -357,6 +357,10 @@ proves nothing. These jobs, and a dispatched run without `plugin-ref`, apply the
 
 The narrowing and the crafted entry are also checked on `merge_group`, the queue's real event,
 whenever `main` has a merge queue. A dispatched run plays that event as well.
+
+When a run of `test.yml` fails because a job got no runner, `.github/workflows/repeat.yml` re-runs
+its failed jobs, up to the sixth attempt. It first names every job that failed for another
+cause, and leaves alone a pull request that has moved on or is closed.
 
 The fixture also builds with Maven (`fixture/pom.xml`, the same sources and tests). A pull request
 runs the action on Maven under the real event on Linux and Windows, and a dispatched run's

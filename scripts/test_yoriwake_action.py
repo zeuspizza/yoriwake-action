@@ -4,6 +4,7 @@ The decision-record and observation fixtures under `fixtures/` were written by r
 plugin on its demo sample, so a change in what the plugin writes shows up here as a failing read.
 """
 
+import contextlib
 import hashlib
 import http.client
 import importlib.util
@@ -603,6 +604,105 @@ class Deepen(unittest.TestCase):
         self.assertFalse(ya.deepen("main", plain / "maps", plain).ready)
 
 
+class RefusedFetch(unittest.TestCase):
+    FORBIDDEN = ("fatal: unable to access 'https://github.com/o/r/': "
+                 "The requested URL returned error: 403")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = Path(tempfile.mkdtemp())
+        cls.repos = Repos(cls.tmp)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def deepen(self, answers, base="main"):
+        """`answers` are git's messages for the first fetches, None for one that goes through."""
+        ws = self.repos.pull_request_checkout()
+        maps = write_map(ws, self.repos.main[-3])
+        real, answers = ya._git, list(answers)
+        self.fetches = []
+
+        def fake(cwd, *args):
+            if args[0] != "fetch":
+                return real(cwd, *args)
+            self.fetches.append(args[1:])
+            message = answers.pop(0) if answers else None
+            return real(cwd, *args) if message is None else (128, message)
+
+        # The script's own `time` only: subprocess also calls time.sleep while it waits for git.
+        with mock.patch.object(ya, "_git", fake), mock.patch.object(ya, "time") as clock:
+            history = ya.deepen(base, maps, ws)
+        self.waits = [call.args[0] for call in clock.sleep.call_args_list]
+        return history
+
+    def test_a_fetch_refused_once_is_repeated_and_noted(self):
+        history = self.deepen([self.FORBIDDEN])
+        self.assertTrue(history.ready, history.notes)
+        self.assertEqual(self.waits, [15])
+        self.assertEqual(self.fetches[0], self.fetches[1])
+        self.assertEqual(len(history.repeats), 1)
+        self.assertIn("error: 403", history.repeats[0])
+        self.assertEqual([n for n in history.notes if "tried again" in n], list(history.repeats))
+
+    def test_a_fetch_refused_twice_is_not_tried_a_third_time(self):
+        history = self.deepen([self.FORBIDDEN, self.FORBIDDEN])
+        self.assertFalse(history.ready)
+        self.assertEqual(len(self.fetches), 2)
+        self.assertEqual(history.notes[-1], f"fetching main from origin failed: {self.FORBIDDEN}")
+
+    def test_the_fetch_of_head_is_repeated_too(self):
+        history = self.deepen([None, None, self.FORBIDDEN])
+        self.assertTrue(history.ready, history.notes)
+        self.assertEqual(self.fetches[2][-1], self.repos.merge)
+        self.assertEqual(self.fetches[2], self.fetches[3])
+        self.assertIn("fetching HEAD from origin", history.repeats[0])
+        self.assertEqual(self.waits, [15])
+
+    def test_a_ref_the_remote_does_not_have_is_fetched_once(self):
+        history = self.deepen([], base="nope")
+        self.assertFalse(history.ready)
+        self.assertEqual((len(self.fetches), self.waits, history.repeats), (1, [], ()))
+
+    def test_which_messages_are_repeated(self):
+        url = "fatal: unable to access 'https://github.com/o/r/': "
+        for message, repeated in (
+                (url + "The requested URL returned error: 429", True),
+                (url + "The requested URL returned error: 503", True),
+                ("error: RPC failed; HTTP 502 curl 22 The requested URL returned error: 502", True),
+                (url + "Failed to connect to github.com port 443 after 75001 ms: "
+                       "Couldn't connect to server", True),
+                (url + "Connection timed out after 300000 milliseconds", True),
+                (url + "Recv failure: Connection reset by peer", True),
+                (url + "Recv failure: Connection was reset", True),
+                ("fetch-pack: unexpected disconnect while reading sideband packet\n"
+                 "fatal: early EOF", True),
+                ("error: RPC failed; HTTP 500", True),
+                (url + "Operation too slow. Less than 1000 bytes/sec transferred", True),
+                (url + "Empty reply from server", True),
+                ("error: RPC failed; curl 92 HTTP/2 stream 5 was not closed cleanly: CANCEL", True),
+                (url + "OpenSSL SSL_connect: SSL_ERROR_SYSCALL in connection to github.com", True),
+                (url + "OpenSSL SSL_read: unexpected eof while reading, errno 0", True),
+                (url + "GnuTLS recv error (-110): The TLS connection was terminated", True),
+                ("fatal: the remote end hung up unexpectedly", True),
+                (url + "The requested URL returned error: 401", False),
+                ("fatal: couldn't find remote ref refs/heads/fix-503", False),
+                ("remote: Repository not found.\n"
+                 "fatal: repository 'https://github.com/o/r/' not found\n"
+                 "fatal: the remote end hung up unexpectedly", False),
+                ("fatal: couldn't find remote ref refs/heads/gone\n"
+                 "fatal: the remote end hung up unexpectedly", False),
+                ("error: Server does not allow request for unadvertised object abc\n"
+                 "fatal: the remote end hung up unexpectedly", False),
+                ("fatal: remote error: upload-pack: not our ref abc\n"
+                 "fatal: the remote end hung up unexpectedly", False),
+                ("Command '['git', 'fetch']' timed out after 1800 seconds", False)):
+            with self.subTest(message):
+                self.deepen([message, message])
+                self.assertEqual(self.waits, [15] if repeated else [])
+
+
 class GitNeverAsks(unittest.TestCase):
     def test_git_runs_without_a_prompt_or_a_dialog_for_credentials(self):
         code, seen = ya._git(None, "-c", "alias.seen=!echo $GIT_TERMINAL_PROMPT $GCM_INTERACTIVE; cat",
@@ -994,6 +1094,19 @@ class CommandLine(unittest.TestCase):
         })
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.outputs(), {"history-ready": "false"})
+
+    def test_deepen_warns_of_a_repeated_fetch_so_the_job_summary_names_it(self):
+        history = ya.History(True, 1, ["refused, tried again", "ready"], ("refused, tried again",))
+        with mock.patch.dict(os.environ, {
+            "GITHUB_EVENT_NAME": "pull_request",
+            "GITHUB_EVENT_PATH": self.payload(pull_request()),
+            "GITHUB_OUTPUT": str(self.out),
+            "YORIWAKE_STATE": str(self.state),
+        }), mock.patch.object(ya, "deepen", return_value=history), \
+                contextlib.redirect_stdout(io.StringIO()):
+            ya.run_deepen()
+        self.assertEqual((self.state / "warnings").read_text(), "refused, tried again\n")
+        self.assertEqual(self.outputs(), {"history-ready": "true"})
 
     def test_deepen_fetches_the_target_branch_of_a_merge_queue_run(self):
         repos = Repos(self.tmp)
