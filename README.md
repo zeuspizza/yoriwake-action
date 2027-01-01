@@ -8,13 +8,14 @@ the whole suite and says why.
 With the default settings, most changes still run every test. With the opt-in
 [`isolated-capture`](#inputs), the median of 13 generated edits in Spring Boot's core module skipped
 87% of its 3,834 tests; over all 36 projects measured it was about half
-([every project](https://github.com/zeuspizza/yoriwake/blob/main/docs/results.md)). With it every
-push to the main branch records that way, which took 3.5 times as long (median, up to 4 test JVMs
-at once; one at a time takes longer).
+([every project](https://github.com/zeuspizza/yoriwake/blob/main/docs/results.md)). Recording
+that way took 3.5 times as long (median, up to 4 test JVMs at once; one at a time takes longer), on
+every push to the main branch or [once a night](#when-to-record-in-isolation).
 
 The step restores the coverage map from the cache, fetches the history selection needs, picks
 yoriwake's flags from the event, runs Gradle or Maven, and writes a job summary of what ran and
-what was skipped. Pushes to the default branch run every test and save the map; pull requests
+what was skipped. Pushes to the default branch run every test and save the map (with
+`isolated-capture: nightly`, scheduled runs save it instead); pull requests
 and [merge queue runs](#in-a-merge-queue) restore it and select.
 
 Nothing it does can skip a test on its own: it only passes flags, and the plugin decides. Every
@@ -80,6 +81,7 @@ asks for one.
 | Event | Flags | Saves the map |
 |---|---|---|
 | `push` to the default branch, `schedule` | selection off: the run records every test (`-Pyoriwake.isolatedCapture` with `isolated-capture: true`, `-Pyoriwake.isolatedCaptureForks=<N>` added with `isolated-capture-forks`) | yes, when HEAD is the commit the run was started for |
+| the same two with `isolated-capture: nightly` | selection off; on `schedule` only, `-Pyoriwake.isolatedCapture`, the forks, and `--no-build-cache` (Maven: `-Dmaven.build.cache.enabled=false`), since a push's cached test result would stand for the recording | `schedule` only, when also every map was written whole |
 | `pull_request` | `-Pyoriwake.select -Pyoriwake.base=origin/<base> -Pyoriwake.trustedMaps=<list>`, or `-Pyoriwake.observe` in place of `select` with `observe: true`; `-Pyoriwake.fullRun` added when the pull request carries the `yoriwake:full-run` label | never |
 | `merge_group` | as on `pull_request`, with `-Pyoriwake.base=origin/<the queue's target branch>` and the label of the queued pull request | never |
 | any other (`pull_request_target`, `issue_comment`, `workflow_dispatch`, pushes to other branches) | selection off: the run records every test | never, and a warning names the event |
@@ -108,16 +110,51 @@ adding it.
 
 ## When to record in isolation
 
-Not in every build, and not on pull requests: with `isolated-capture: true` the runs that save the map
-record in isolation, and pull requests and merge queue runs use their map.
+Not in every build, and not on pull requests: the runs that save the map record in isolation, and
+pull requests and merge queue runs use their map. Recording took 3.48 times as long (median of 36
+Gradle projects, 2 or 4 test JVMs at a time; one at a time takes longer).
 
-- **On each push to the default branch**, when the extra recording time is acceptable. Recording took
-  3.48 times as long (median of 36 Gradle projects, 2 or 4 test JVMs at a time; one at a time takes longer).
-- **Do not turn it on for the nightly run alone, for now.** Every push to the default branch saves a map too, and pull requests restore
-  the newest: with the input on for the `schedule` alone, the next push's map takes the nightly one's place.
-  At a commit whose map a push has already saved, the nightly run saves nothing.
-- **In the job that also runs on pull requests,** not in a recording job of its own: a map is restored only by
-  the workflow, job and `key` that saved it.
+- **On each push to the default branch**, `isolated-capture: true`, when that time is acceptable there.
+  Pull requests then use the newest map there can be.
+- **Once a night**, `isolated-capture: nightly`, when it is not. Scheduled runs record in isolation and save;
+  pushes to the default branch run every test at their usual speed and save no map, so pull
+  requests use the nightly one until the next. The more was merged since, the more tests a pull request may run.
+
+`nightly` needs a schedule in the same workflow, and the input in the job that also runs on pull
+requests: a map is restored only by the workflow, job and `key` that saved it.
+
+```yaml
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  schedule:
+    - cron: '17 2 * * *' # GitHub runs it on the default branch, in UTC
+
+# permissions and the job's other steps as in Usage
+      - uses: zeuspizza/yoriwake-action@<release>
+        with:
+          isolated-capture: nightly
+```
+
+- **The first nightly map** comes with the next scheduled run. Until then pull requests use the map the
+  last push saved, or run every test if there is none.
+- **Every scheduled run counts**, whatever its time: a weekly one of the same job records in isolation too.
+- **A night that fails** before its maps are written whole saves nothing, with a warning, and pull
+  requests keep the last map. Tests that fail do not stop the save. Re-run the failed run from the
+  Actions page to record before the next night.
+- **A night that is cancelled or times out** saves nothing either, without a warning of yoriwake's. Let
+  `timeout-minutes` allow for the longer recording, and keep a push from cancelling it: with `concurrency`, set
+  `cancel-in-progress: ${{ github.event_name == 'pull_request' }}`.
+- **The job summary** of a pull request or merge queue run names the commit the map was recorded at and how many
+  commits its base branch is ahead. On one into the default branch it warns when that branch moved on from the map more
+  than four days ago, since a scheduled run should have recorded by then. GitHub disables the schedules
+  of a public repository after 60 days without activity.
+- **A test that broke on the default branch since the last night** is not listed as "Failing before" on
+  a pull request until the next one.
+- **With `default-branch` set to another branch than the repository's default**, `nightly` does nothing
+  but warn: GitHub runs schedules on the repository's default branch only. Pushes save as with `false`.
 
 ## In a merge queue
 
@@ -160,11 +197,13 @@ A pull request's run can save a cache entry that its later runs restore before t
 branch's, through a workflow or build edit it pushes and then reverts, which the final diff no
 longer shows. A crafted map can make a run skip almost every test. So:
 
-- A push to the default branch or a schedule that saves the map also uploads each map's digest
+- A push to the default branch or a schedule that saves the map (the schedule only, with
+  `isolated-capture: nightly`) also uploads each map's digest
   (the `map-digest` file the plugin writes) as an artifact named after the cache key,
   `yoriwake-maps-<hash of the key>`. An exact-key hit saves nothing and uploads nothing.
 - A pull request takes the commit from the key of the entry it restored, asks GitHub for the
-  `push` and `schedule` runs of the default branch (`default-branch` when set) at that commit, and
+  `push` and `schedule` runs of the default branch (`default-branch` when set) at that commit, or for
+  the one run a nightly map's key names, and
   keeps the artifact one of them uploaded for that key only when GitHub's record of the run says:
   in this repository, at a commit the default branch contains. It asks five runs at most.
   Artifacts other runs upload under the same name cannot hide that one.
@@ -225,8 +264,8 @@ has the threat model.
 | `gradle-args` | | More arguments for Gradle, separated by spaces, without quoting; ignored on Maven, with a warning. Naming yoriwake's `select`, `observe`, `complement`, `fullRun`, `base` or `trustedMaps` here makes the run record every test: the action sets those. |
 | `maven-args` | | More arguments for Maven, such as `--batch-mode`, as `gradle-args` is for Gradle; ignored on Gradle, with a warning. |
 | `observe` | `false` | On pull requests and merge queue runs, run every test and report what selection would have left out, instead of selecting. Each task's `observation.json` is uploaded as an artifact named after the commit and job. |
-| `isolated-capture` | `false` | Record the map with a fresh test JVM per test class on the runs that save it. Narrower to select, but `true` makes every push to the default branch, and every schedule, slower: [when to record in isolation](#when-to-record-in-isolation). |
-| `isolated-capture-forks` | | With `isolated-capture: true`, how many of those test JVMs may run at the same time: a count, or `cores` for the runner's processors. It shortens the recording and never lowers the build's own setting; other runs keep that setting. Off by default, since tests that share a database or a port can fail when they run at once. On Gradle a count above the runner's processors also needs `--max-workers=<N>` in `gradle-args`. See [Recording each test class in its own JVM](https://github.com/zeuspizza/yoriwake/blob/main/docs/reference.md#recording-each-test-class-in-its-own-jvm). |
+| `isolated-capture` | `false` | Record the map with a fresh test JVM per test class on the runs that save it. Narrower to select, but `true` makes every push to the default branch, and every schedule, slower. `nightly` records this way on the workflow's scheduled runs only, and pushes save no map: [when to record in isolation](#when-to-record-in-isolation). Any other value counts as `false`, with a warning. |
+| `isolated-capture-forks` | | With `isolated-capture: true` or `nightly`, how many of those test JVMs may run at the same time: a count, or `cores` for the runner's processors. It shortens the recording and never lowers the build's own setting; other runs keep that setting. Off by default, since tests that share a database or a port can fail when they run at once. On Gradle a count above the runner's processors also needs `--max-workers=<N>` in `gradle-args`. See [Recording each test class in its own JVM](https://github.com/zeuspizza/yoriwake/blob/main/docs/reference.md#recording-each-test-class-in-its-own-jvm). |
 | `key` | | Added to the cache key. Required in a matrix (`strategy.job-total` above 1): without it a matrix job records every test and saves no map, since its legs would share one map. |
 | `working-directory` | `.` | The directory holding `gradlew`, or `pom.xml` and `mvnw` for Maven. |
 | `map-dir` | `<working-directory>/.gradle/yoriwake`; on Maven `<reactor root>/.yoriwake/yoriwake`, the reactor root being the nearest directory at or above the working directory that holds `.mvn`, else the working directory | The map directory to cache. Set it when the build uses `--project-cache-dir`, or `-f` names a POM elsewhere. |
@@ -235,7 +274,7 @@ has the threat model.
 | `github-token` | `github.token` | Reads the uploaded digests on pull requests and merge queue runs. Needs `actions: read`, and in a private repository's merge queue `pull-requests: read`. |
 
 The cache key is made of the runner OS, the workflow, the job, `key`, the map format and the
-commit; a restore falls back to the newest entry with the same prefix. Each job keeps its own maps.
+commit, with `nightly-<run id>-` before the commit with `isolated-capture: nightly`; a restore falls back to the newest entry with the same prefix. Each job keeps its own maps.
 The undecoded `raw/` records are never cached, nor `selection.tsv`: it decides what a complement run
 leaves out, no map digest covers it, so it comes only from the run that wrote it.
 
@@ -295,7 +334,7 @@ leaves a run that records every test, and prints a warning that the job summary 
 | Warning | Cause |
 |---|---|
 | no Python 3.8 or later on this runner | The runner has no `python3` or `python` of that version. Nothing but the build runs. |
-| no map was restored (a cache miss, or the restore failed) | The first run of a job, a new `key`, a new map format, an evicted entry, or a cache-service failure. Any directory left at `map-dir` is deleted before the build. The next push to the default branch saves a map. |
+| no map was restored (a cache miss, or the restore failed) | The first run of a job, a new `key`, a new map format, an evicted entry, or a cache-service failure. Any directory left at `map-dir` is deleted before the build. The next push to the default branch saves a map; with `isolated-capture: nightly` the next scheduled run does, and a push that restored none warns too. |
 | the history is not ready | No merge base with `origin/<base>`, even after deepening to the full history, or a restored map was captured at a commit that is not on the base branch (the base was rebased or force-pushed). Deepening goes 50 commits, then 500, then the whole history; `fetch-depth: 0` on checkout skips it. A fetch GitHub refuses (403, 429, 5xx) or that loses its connection is tried once more after 15 seconds, with a warning of its own. |
 | the pull request's base branch could not be read from the event | The event payload has no base branch, or not one git accepts. |
 | the merge queue's target branch could not be read from the event | The same, on a `merge_group` event. |
@@ -310,6 +349,10 @@ leaves a run that records every test, and prints a warning that the job summary 
 | a push to `<ref>`: ... is not the default branch | A push to another branch. Set `default-branch` if the repository's default is not the branch that should save. |
 | HEAD is ..., not the commit this run was started for | A step before the action checked out another commit, so the map is not saved under this commit. |
 | the `isolated-capture-forks` input is '`<value>`' | It is neither a count of 1 or more nor `cores`. The run records in isolation with the build's own number of test JVMs and saves the map. |
+| the `isolated-capture` input is '`<value>`' | It is none of `true`, `false` and `nightly`, and counts as `false`. What the run does is otherwise unchanged. |
+| GitHub runs schedules on `<branch>` only | `isolated-capture: nightly` with a `default-branch` that is not the repository's. A push to it saves the map as with `false`; the schedule saves none. |
+| ..., so this run saves no map and pull requests keep the last one saved | A scheduled run with `isolated-capture: nightly` whose build did not record in isolation, recorded no whole map, or left one half written, as after running out of memory. Shown on the run, not in its job summary. |
+| `<base>` moved on from the newest restored map more than 4 days ago | With `isolated-capture: nightly`: the schedule is disabled, or its runs fail or save no map. The pull request still selects. |
 | the trusted-map lookup did not finish | The step that looks up the default branch's digests failed or was skipped, so the list may not be its own. |
 | the trusted-map list has no file | The action's first step could not create it. |
 | the trusted-map list names no map: no run of the default branch vouched for the restored maps | Printed after one of the warnings below, which says why. |
@@ -321,7 +364,7 @@ Each of these leaves the trusted-map list empty, so the run records every test:
 |---|---|
 | the token cannot read this repository's artifacts | The job's token lacks `actions: read`. |
 | the restored cache entry's key names no commit | The restored entry was not saved by this action. |
-| no run of `<branch>` uploaded the digests of the restored cache entry | The restored entry is not one a push to the default branch or a schedule saved (a pull request's own, or one an older action release saved), its artifact expired, or the upload failed. The next push to the default branch uploads them. |
+| no run of `<branch>` uploaded the digests of the restored cache entry | The restored entry is not one a push to the default branch or a schedule saved (a pull request's own, or one an older action release saved), its artifact expired, or the upload failed. The next push to the default branch uploads them, or with `isolated-capture: nightly` the next scheduled run. |
 | looking up the default branch's digests failed | An API error or rate limit, or an artifact that could not be read. |
 | the default branch or the repository id is unknown | The event has no default branch and `default-branch` is empty. |
 
@@ -330,7 +373,8 @@ usable map, a change it cannot see through, a requested full run); the summary's
 declined" column names them, and `./gradlew yoriwakeExplainTest` (on Maven,
 `mvn test-compile yoriwake:explain`) explains them. One of them is a
 test JDK other than the one the map was recorded on, as after a runner image update: pull
-requests and merge queue runs run every test until the next push to the default branch records on the new JDK.
+requests and merge queue runs run every test until the next push to the default branch, or with
+`isolated-capture: nightly` the next scheduled run, records on the new JDK.
 
 ## What it never does
 
@@ -354,6 +398,9 @@ planted under `main`'s key, and records every test when its token lacks `actions
 permission warning on a private repository). A pull request before `main` has an entry warns and
 proves nothing. These jobs, and a dispatched run without `plugin-ref`, apply the plugin release
 `fixture/settings.gradle.kts` names.
+
+On Linux a dispatched run also plays a night: a push without the option, a schedule with `isolated-capture: nightly` at the
+same commit, a push with it, and a pull request that selects from the nightly map.
 
 The narrowing and the crafted entry are also checked on `merge_group`, the queue's real event,
 whenever `main` has a merge queue. A dispatched run plays that event as well.

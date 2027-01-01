@@ -36,8 +36,9 @@ inputs:
   isolated-capture:
     description: >-
       Record the map with a fresh test JVM per test class on the runs that save it. `true` makes
-      every push to the default branch, and every schedule, slower; pull requests never record this
-      way, they use the map.
+      every push to the default branch, and every schedule, slower. `nightly` records this way on
+      the workflow's `on: schedule` runs only, and pushes save no map. Pull requests never record
+      this way, they use the map.
     default: 'false'
   isolated-capture-forks:
     description: >-
@@ -132,6 +133,7 @@ runs:
         TOOL: ${{ steps.tool.outputs.tool }}
         INPUT_KEY: ${{ inputs.key }}
         INPUT_MAP_DIR: ${{ inputs.map-dir }}
+        INPUT_ISOLATED_CAPTURE: ${{ inputs.isolated-capture }}
         INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
         WORKFLOW: ${{ github.workflow }}
         JOB: ${{ github.job }}
@@ -180,7 +182,12 @@ runs:
         part() { printf '%s' "$1" | tr ',\n' '__'; }
         prefix="yoriwake-$(part "$OS")-$(part "$WORKFLOW")-$(part "$JOB")-$(part "$INPUT_KEY")-map$MAP_FORMAT-"
         echo "restore-prefix=$prefix" >> "$GITHUB_OUTPUT"
-        echo "key=$prefix$SHA" >> "$GITHUB_OUTPUT"
+        # An entry is never overwritten, so each nightly map needs a key of its own at a commit that has
+        # an entry already. Restores still find it by the prefix, a pull request asks the run it names
+        # for the digests, and the commit stays at the key's end.
+        kind=""
+        if [ "$INPUT_ISOLATED_CAPTURE" = nightly ]; then kind="nightly-$GITHUB_RUN_ID-"; fi
+        echo "key=$prefix$kind$SHA" >> "$GITHUB_OUTPUT"
 
     # The excluding lines match nothing: actions/cache expands the paths without implicit
     # descendants, so the directory is archived whole. They stay because the path list sets the
@@ -227,6 +234,8 @@ runs:
         PYTHON: ${{ steps.setup.outputs.python }}
         YORIWAKE_STATE: ${{ steps.setup.outputs.state }}
         YORIWAKE_MAP_DIR: ${{ steps.setup.outputs.map-dir }}
+        YORIWAKE_ISOLATED_CAPTURE: ${{ inputs.isolated-capture }}
+        YORIWAKE_DEFAULT_BRANCH: ${{ inputs.default-branch }}
       run: '"$PYTHON" "$GITHUB_ACTION_PATH/scripts/yoriwake_action.py" deepen'
 
     # The list a selecting run narrows by: the digests a run of the default branch uploaded for
@@ -251,6 +260,7 @@ runs:
       env:
         PYTHON: ${{ steps.setup.outputs.python }}
         YORIWAKE_STATE: ${{ steps.setup.outputs.state }}
+        YORIWAKE_MAP_DIR: ${{ steps.setup.outputs.map-dir }}
         YORIWAKE_OBSERVE: ${{ inputs.observe }}
         YORIWAKE_ISOLATED_CAPTURE: ${{ inputs.isolated-capture }}
         YORIWAKE_ISOLATED_CAPTURE_FORKS: ${{ inputs.isolated-capture-forks }}
@@ -407,12 +417,19 @@ runs:
       if: ${{ !cancelled() && steps.flags.outcome == 'success' && steps.flags.outputs.save == 'true' }}
       continue-on-error: true
       shell: bash
+      env:
+        PYTHON: ${{ steps.setup.outputs.python }}
+        NIGHTLY: ${{ steps.flags.outputs.nightly }}
+        YORIWAKE_STATE: ${{ steps.setup.outputs.state }}
+        YORIWAKE_MAP_DIR: ${{ steps.setup.outputs.map-dir }}
+        YORIWAKE_STARTED: ${{ steps.setup.outputs.started }}
+        YORIWAKE_FLAGS: ${{ steps.build.outputs.flags || steps.flags.outputs.flags }}
       run: |
         head=$(git rev-parse HEAD)
-        if [ "$head" = "$GITHUB_SHA" ]; then
-          echo "save=true" >> "$GITHUB_OUTPUT"
-        else
+        if [ "$head" != "$GITHUB_SHA" ]; then
           echo "::warning title=yoriwake::HEAD is $head, not the commit this run was started for ($GITHUB_SHA), so the map is not saved"
+        elif [ "$NIGHTLY" != true ] || "$PYTHON" "$GITHUB_ACTION_PATH/scripts/yoriwake_action.py" keep; then
+          echo "save=true" >> "$GITHUB_OUTPUT"
         fi
 
     - id: stash

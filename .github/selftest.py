@@ -4,6 +4,7 @@
     python3 .github/selftest.py payload push <branch> <file>
     python3 .github/selftest.py payload pull_request <base> <file> [label ...]
     python3 .github/selftest.py payload merge_group <target> <file>
+    python3 .github/selftest.py payload schedule - <file>
     python3 .github/selftest.py reset
     python3 .github/selftest.py mutate
     python3 .github/selftest.py craft <honest map directory>
@@ -110,6 +111,8 @@ EVERY = {
 def payload(event, base, path, labels):
     if event == "push":
         data = {"ref": f"refs/heads/{base}", "repository": {"default_branch": base}}
+    elif event == "schedule":
+        data = {"schedule": "0 3 * * *"}
     elif event == "merge_group":
         # The action reads the labels of the pull request the entry's branch names: this
         # repository's first, merged and without one.

@@ -874,6 +874,97 @@ jobs:
         run: >-
           python3 .github/selftest.py check --outcome failure --kind select
           --map-restored true --history-ready true --ran all --broken --decline map-untrusted
+      # A nightly isolated recording, under its own key: a push without the option saves a map at
+      # this commit, the schedule saves one beside it, a push with the option saves none, and a pull
+      # request selects, which it could not from the push's map, recorded in one shared JVM.
+      - if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: |
+          python3 .github/selftest.py reset
+          python3 .github/selftest.py payload schedule - "$RUNNER_TEMP/schedule.json"
+      - id: shared-push
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        uses: ./
+        env:
+          YORIWAKE_EVENT_NAME: push
+          YORIWAKE_EVENT_PATH: ${{ runner.temp }}/push.json
+        with:
+          working-directory: fixture
+          key: ${{ env.KEY }}-nightly
+      - if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: python3 .github/selftest.py reset
+      - id: nightly
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        uses: ./
+        env:
+          YORIWAKE_EVENT_NAME: schedule
+          YORIWAKE_EVENT_PATH: ${{ runner.temp }}/schedule.json
+        with:
+          working-directory: fixture
+          key: ${{ env.KEY }}-nightly
+          isolated-capture: nightly
+      - name: check the nightly run recorded in isolation
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        env:
+          FLAGS: ${{ steps.nightly.outputs.flags }}
+          ACTION_OUTCOME: ${{ steps.nightly.outcome }}
+          RUN_KIND: ${{ steps.nightly.outputs.run-kind }}
+          MAP_RESTORED: ${{ steps.nightly.outputs.map-restored }}
+          HISTORY_READY: ${{ steps.nightly.outputs.history-ready }}
+        run: |
+          python3 .github/selftest.py check --outcome success --kind record \
+            --map-restored true --history-ready '' --ran all
+          grep -qF -e '-Pyoriwake.isolatedCapture' <<< "$FLAGS"
+          python3 .github/selftest.py reset
+      - id: nightly-push
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        uses: ./
+        env:
+          YORIWAKE_EVENT_NAME: push
+          YORIWAKE_EVENT_PATH: ${{ runner.temp }}/push.json
+        with:
+          working-directory: fixture
+          key: ${{ env.KEY }}-nightly
+          isolated-capture: nightly
+      - name: check the push recorded without isolation and saved nothing
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        env:
+          FLAGS: ${{ steps.nightly-push.outputs.flags }}
+          ACTION_OUTCOME: ${{ steps.nightly-push.outcome }}
+          RUN_KIND: ${{ steps.nightly-push.outputs.run-kind }}
+          MAP_RESTORED: ${{ steps.nightly-push.outputs.map-restored }}
+          HISTORY_READY: ${{ steps.nightly-push.outputs.history-ready }}
+        run: |
+          python3 .github/selftest.py check --outcome success --kind record \
+            --map-restored true --history-ready '' --ran all
+          if grep -qF -e 'isolatedCapture' <<< "$FLAGS"; then exit 1; fi
+          gh api "repos/$GITHUB_REPOSITORY/actions/caches?key=$PREFIX$KEY-nightly-" \
+            --jq '.actions_caches[].key' | tee "$RUNNER_TEMP/nightly-keys"
+          test "$(wc -l < "$RUNNER_TEMP/nightly-keys")" -eq 2
+          grep -qE -e "-map[0-9]+-nightly-$GITHUB_RUN_ID-$GITHUB_SHA\$" "$RUNNER_TEMP/nightly-keys"
+          python3 .github/selftest.py reset
+          python3 .github/selftest.py mutate
+      - id: nightly-select
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        continue-on-error: true # the change breaks two tests
+        uses: ./
+        env:
+          YORIWAKE_EVENT_NAME: pull_request
+          YORIWAKE_EVENT_PATH: ${{ runner.temp }}/pr.json
+        with:
+          working-directory: fixture
+          key: ${{ env.KEY }}-nightly
+          isolated-capture: nightly
+      - name: check the pull request selected from the nightly map
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        env:
+          ACTION_OUTCOME: ${{ steps.nightly-select.outcome }}
+          RUN_KIND: ${{ steps.nightly-select.outputs.run-kind }}
+          MAP_RESTORED: ${{ steps.nightly-select.outputs.map-restored }}
+          HISTORY_READY: ${{ steps.nightly-select.outputs.history-ready }}
+        run: >-
+          python3 .github/selftest.py check --outcome failure --kind select
+          --map-restored true --history-ready true --ran selected --broken
+
       - name: stop the Gradle daemons before the cache is saved
         if: always()
         working-directory: fixture

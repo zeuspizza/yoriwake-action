@@ -50,6 +50,8 @@ def choose(event, payload=None, **overrides):
         observe=False,
         isolated_capture=False,
         isolated_capture_forks="",
+        isolated_nightly=False,
+        run_branch="main",
         default_branch="",
         map_restored=True,
         history_ready=True,
@@ -368,6 +370,69 @@ class ChooseFlags(unittest.TestCase):
 MAVEN_OFF = ["-Dyoriwake.select=false", "-Dyoriwake.observe=false"]
 
 
+class NightlyFlags(unittest.TestCase):
+    """`isolated-capture: nightly`: the schedule records in isolation and is the only run that saves."""
+
+    def test_the_schedule_records_in_isolation_and_saves(self):
+        decision = choose("schedule", {"schedule": "0 3 * * *"}, isolated_nightly=True,
+                          isolated_capture_forks="4")
+        self.assertEqual(decision, ya.Decision(
+            "record", [*OFF, "-Pyoriwake.isolatedCapture", "-Pyoriwake.isolatedCaptureForks=4",
+                       "--no-build-cache"], True, [], True))
+
+    def test_only_the_nightly_recording_turns_the_build_cache_off(self):
+        for event, payload in (("schedule", {}), ("push", push())):
+            self.assertNotIn("--no-build-cache", choose(event, payload, isolated_capture=True).flags)
+        self.assertNotIn("--no-build-cache", choose("push", push(), isolated_nightly=True).flags)
+
+    def test_a_push_to_the_default_branch_records_as_the_build_is_set_and_saves_nothing(self):
+        decision = choose("push", push(), isolated_nightly=True, isolated_capture_forks="4")
+        self.assertEqual(decision, ya.Decision("record", OFF, False, []))
+
+    def test_maven_takes_both_as_user_properties(self):
+        off = [flag.replace("-P", "-D") for flag in OFF]
+        self.assertEqual(choose("schedule", {}, isolated_nightly=True, tool="maven").flags,
+                         [*off, "-Dyoriwake.isolatedCapture", "-Dmaven.build.cache.enabled=false"])
+        self.assertEqual(choose("push", push(), isolated_nightly=True, tool="maven").flags, off)
+
+    def test_a_run_without_a_map_names_the_schedule_trigger(self):
+        for event, payload in (("push", push()), ("pull_request", pull_request()),
+                               ("merge_group", merge_group())):
+            for nightly in (True, False):
+                decision = choose(event, payload, isolated_nightly=nightly, map_restored=False)
+                self.assertEqual(any("`on: schedule`" in w for w in decision.warnings), nightly,
+                                 (event, decision.warnings))
+
+    def test_a_pull_request_with_a_map_selects_as_without_the_option(self):
+        self.assertEqual(choose("pull_request", pull_request(), isolated_nightly=True),
+                         choose("pull_request", pull_request()))
+
+    def test_a_matrix_job_without_a_key_still_saves_nothing(self):
+        decision = choose("schedule", {}, isolated_nightly=True, job_total=2)
+        self.assertEqual((decision.flags, decision.save, decision.nightly), (OFF, False, False))
+
+    def test_a_default_branch_github_runs_no_schedule_on_saves_on_the_push_instead(self):
+        pushed = choose("push", push("refs/heads/develop", "main"), isolated_nightly=True,
+                        default_branch="develop")
+        self.assertEqual((pushed.flags, pushed.save, len(pushed.warnings)), (OFF, True, 1))
+        scheduled = choose("schedule", {}, isolated_nightly=True, default_branch="develop",
+                           run_branch="main")
+        self.assertEqual((scheduled.flags, scheduled.save, scheduled.nightly, len(scheduled.warnings)),
+                         (OFF, False, False, 1))
+        for decision in (pushed, scheduled):
+            self.assertIn("main", decision.warnings[0])
+            self.assertIn("develop", decision.warnings[0])
+        # Its pushes save, so the schedule is not what a missing map waits for.
+        missing = choose("pull_request", {**pull_request(), **push()}, isolated_nightly=True,
+                         default_branch="develop", map_restored=False)
+        self.assertNotIn("schedule", missing.warnings[0])
+
+    def test_naming_the_repository_s_own_default_branch_changes_nothing(self):
+        for event, payload in (("push", push()), ("schedule", {})):
+            self.assertEqual(choose(event, payload, isolated_nightly=True, default_branch="main"),
+                             choose(event, payload, isolated_nightly=True))
+
+
 class ChooseMavenFlags(unittest.TestCase):
     """Maven takes the same flags, in the same cases, as user properties."""
 
@@ -602,6 +667,154 @@ class Deepen(unittest.TestCase):
     def test_a_directory_that_is_not_a_repository_is_not_ready(self):
         plain = Path(tempfile.mkdtemp(dir=self.tmp))
         self.assertFalse(ya.deepen("main", plain / "maps", plain).ready)
+
+
+class MapAge(unittest.TestCase):
+    """What a pull request's summary says of a nightly map's age, over real repositories."""
+
+    DAY = 86400
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = Path(tempfile.mkdtemp())
+        cls.repos = Repos(cls.tmp)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def committed(self, commit):
+        return int(git(self.repos.origin, "show", "-s", "--format=%ct", commit))
+
+    def age(self, *commits, days=0, scheduled=True, ws=None):
+        """The line and the warning, `days` after the first commit the newest of `commits` lacks."""
+        if ws is None:
+            ws = self.repos.pull_request_checkout()
+            self.assertTrue(ya.deepen("main", ws / "no-maps", ws).ready)
+        at = max(self.repos.main.index(commit) for commit in commits) + 1
+        since = self.committed(self.repos.main[min(at, len(self.repos.main) - 1)])
+        return ya.map_age(ws, "main", commits, since + days * self.DAY, scheduled)
+
+    def test_the_line_names_the_commit_and_how_far_the_base_moved_on(self):
+        commit = self.repos.main[-4]
+        self.assertEqual(self.age(commit), (
+            f"The restored map was recorded at commit `{commit[:12]}`; `main` is 3 commits ahead of it.",
+            ""))
+
+    def test_it_warns_once_the_first_later_commit_is_over_four_days_old(self):
+        commit = self.repos.main[-4]
+        self.assertEqual(self.age(commit, days=3)[1], "")
+        self.assertIn("no scheduled run has saved one since", self.age(commit, days=5)[1])
+
+    def test_an_old_map_of_a_base_that_did_not_move_is_no_warning(self):
+        line, late = self.age(self.repos.main[-1], days=30)
+        self.assertIn("is 0 commits ahead", line)
+        self.assertEqual(late, "")
+
+    def test_a_base_no_schedule_runs_on_is_never_late(self):
+        line, late = self.age(self.repos.main[-4], days=30, scheduled=False)
+        self.assertIn("3 commits", line)
+        self.assertEqual(late, "")
+
+    def test_of_two_maps_the_line_names_the_older_and_the_newer_decides_the_warning(self):
+        older, newer = self.repos.main[-6], self.repos.main[-1]
+        line, late = self.age(older, newer, days=30)
+        self.assertIn(f"The oldest of the restored maps was recorded at commit `{older[:12]}`", line)
+        self.assertIn("5 commits", line)
+        self.assertEqual(late, "")
+
+    def test_no_map_with_a_commit_says_nothing(self):
+        self.assertEqual(ya.map_age(self.tmp, "main", [], 0, True), ("", ""))
+
+    def test_a_directory_git_cannot_read_says_nothing(self):
+        plain = Path(tempfile.mkdtemp(dir=self.tmp))
+        self.assertEqual(ya.map_age(plain, "main", [self.repos.main[0]], 0, True), ("", ""))
+
+    def test_a_merged_pull_request_is_one_commit_however_short_the_clone(self):
+        """The map's commit is reachable through the merged branch long before the base branch's own
+        line reaches it, so the clone can be deep enough to select and too short to count."""
+        work, origin = self.tmp / "long", self.tmp / "long-origin"
+        work.mkdir()
+        git(work, "init", "-q", "-b", "main")
+        for name, value in (("user.email", "t@example.com"), ("user.name", "t"), ("commit.gpgsign", "false")):
+            git(work, "config", name, value)
+        captured = Repos.commit(work, "captured")
+        git(work, "checkout", "-q", "-b", "feature")
+        Repos.commit(work, "feature")
+        git(work, "checkout", "-q", "main")
+        for n in range(8):
+            Repos.commit(work, f"main {n}")
+        git(work, "merge", "-q", "--no-ff", "-m", "merge", "feature")
+        git(self.tmp, "clone", "-q", "--bare", str(work), str(origin))
+        for depth, said in ((4, "at least 4 commits"), (100, "is 9 commits")):
+            ws = Path(tempfile.mkdtemp(dir=self.tmp))
+            git(ws, "init", "-q")
+            git(ws, "fetch", "-q", f"--depth={depth}", origin.as_uri(), "+main:refs/remotes/origin/main")
+            self.assertIn(said, ya.map_age(ws, "main", [captured], 0, True)[0])
+
+    def deepen_step(self, ws, payload=None, **environment):
+        state = Path(tempfile.mkdtemp(dir=self.tmp))
+        output, event = state / "output", state / "event.json"
+        event.write_text(json.dumps({**pull_request(), **push()} if payload is None else payload))
+        result = subprocess.run(
+            [sys.executable, str(Path(ya.__file__)), "deepen"], cwd=ws, capture_output=True, text=True,
+            env={**BASE_ENV, "GITHUB_OUTPUT": str(output), "YORIWAKE_STATE": str(state),
+                 "GITHUB_EVENT_NAME": "pull_request", "GITHUB_EVENT_PATH": str(event),
+                 "YORIWAKE_MAP_DIR": ".gradle/yoriwake", **environment})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(output.read_text(), "history-ready=true\n")
+        line = state / "map-age"
+        return line.read_text() if line.is_file() else None, result.stdout
+
+    def test_the_deepen_step_leaves_the_line_only_with_the_option(self):
+        ws = self.repos.pull_request_checkout()
+        write_map(ws, self.repos.main[-4])
+        self.assertIn("3 commits ahead", self.deepen_step(ws, YORIWAKE_ISOLATED_CAPTURE="nightly")[0])
+        for value in ("true", "false", "", "Nightly"):
+            self.assertIsNone(self.deepen_step(ws, YORIWAKE_ISOLATED_CAPTURE=value)[0], value)
+        self.assertIsNone(self.deepen_step(ws, YORIWAKE_ISOLATED_CAPTURE="nightly",
+                                           YORIWAKE_DEFAULT_BRANCH="develop")[0])
+
+    def test_the_deepen_step_warns_only_of_the_branch_the_schedule_runs_on(self):
+        origin = self.tmp / "old-origin"
+        work = self.tmp / "old"
+        work.mkdir()
+        git(work, "init", "-q", "-b", "main")
+        git(work, "config", "commit.gpgsign", "false")
+        commits = []
+        for days in (11, 10, 9):
+            when = f"{int(time.time()) - days * self.DAY} +0000"
+            subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "c"], cwd=work, check=True,
+                           env={**os.environ, "GIT_COMMITTER_DATE": when, "GIT_AUTHOR_DATE": when,
+                                "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+                                "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"})
+            commits.append(git(work, "rev-parse", "HEAD"))
+        git(work, "branch", "release")
+        git(self.tmp, "clone", "-q", "--bare", str(work), str(origin))
+        git(work, "remote", "add", "origin", origin.as_uri())
+        write_map(work, commits[0])
+        for base, warned in (("main", True), ("release", False)):
+            line, stdout = self.deepen_step(work, {**pull_request(base), **push()},
+                                            YORIWAKE_ISOLATED_CAPTURE="nightly")
+            self.assertIn("2 commits ahead", line)
+            self.assertEqual("::warning" in stdout, warned, stdout)
+
+    def test_an_age_that_cannot_be_worked_out_leaves_the_history_ready(self):
+        ws = self.repos.pull_request_checkout()
+        write_map(ws, self.repos.main[-4])
+        state, output = Path(tempfile.mkdtemp(dir=self.tmp)), self.tmp / "output"
+        event = state / "event.json"
+        event.write_text(json.dumps({**pull_request(), **push()}))
+        with mock.patch.dict(os.environ, {
+                "GITHUB_EVENT_NAME": "pull_request", "GITHUB_EVENT_PATH": str(event),
+                "GITHUB_OUTPUT": str(output), "YORIWAKE_STATE": str(state),
+                "YORIWAKE_MAP_DIR": str(ws / ".gradle" / "yoriwake"),
+                "YORIWAKE_ISOLATED_CAPTURE": "nightly"}), \
+                mock.patch.object(ya.os, "getcwd", return_value=str(ws)), \
+                mock.patch.object(ya, "map_age", side_effect=RuntimeError("broken")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            ya.run_deepen()
+        self.assertEqual(output.read_text(), "history-ready=true\n")
 
 
 class RefusedFetch(unittest.TestCase):
@@ -899,6 +1112,16 @@ class Summary(unittest.TestCase):
         self.assertEqual(row.count("|"), 7, row)
 
 
+class SummaryAge(unittest.TestCase):
+    def test_the_line_on_the_map_s_age_follows_the_commit_and_is_all_that_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            facts = (Path(tmp) / "maps", None, "abc", "select", "", [], Path(tmp) / "stage")
+            without, _ = ya.summarise(*facts)
+            with_age, _ = ya.summarise(*facts, age="The restored map was recorded at commit `abc`.")
+        self.assertIn("**select**.\n\nThe restored map was recorded", with_age)
+        self.assertEqual(with_age.replace("The restored map was recorded at commit `abc`.\n\n", ""), without)
+
+
 class CommandLine(unittest.TestCase):
     """The subcommands as the action calls them: facts in the environment, answers in files."""
 
@@ -1004,6 +1227,36 @@ class CommandLine(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(self.outputs(), {"kind": "record", "flags": flags, "save": "true"})
             self.assertEqual("::warning" in result.stdout, warns, value)
+
+    def nightly_flags(self, event, payload, **env):
+        self.out.write_text("")
+        result = self.run_helper("flags", {
+            "GITHUB_EVENT_NAME": event, "GITHUB_EVENT_PATH": self.payload(payload),
+            "GITHUB_REF_NAME": "main", "YORIWAKE_MAP_RESTORED": "true",
+            "YORIWAKE_MAP_DIR": str(self.tmp / "maps"), **env})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return self.outputs(), result.stdout
+
+    def test_flags_reads_nightly_and_notes_which_restored_maps_are_whole(self):
+        place(self.tmp / "maps", "test-7f007aca", {"map-digest": f"sha256 {DIGEST}\n"})
+        place(self.tmp / "maps", "it-0badf00d", {"coverage.tsv": ""})
+        outputs, _ = self.nightly_flags("schedule", {}, YORIWAKE_ISOLATED_CAPTURE="nightly")
+        self.assertEqual(outputs, {"kind": "record", "save": "true", "nightly": "true",
+                                   "flags": " ".join([*OFF, "-Pyoriwake.isolatedCapture",
+                                                      "--no-build-cache"])})
+        self.assertEqual((self.state / "digests-before.tsv").read_text(),
+                         f"test-7f007aca\t{DIGEST}\n")
+        outputs, _ = self.nightly_flags("push", push(), YORIWAKE_ISOLATED_CAPTURE="nightly")
+        self.assertEqual(outputs, {"kind": "record", "save": "false", "flags": " ".join(OFF)})
+
+    def test_flags_warns_of_a_value_it_does_not_know_and_reads_it_as_false(self):
+        for value in ("Nightly", "weekly", "TRUE"):
+            outputs, stdout = self.nightly_flags("schedule", {}, YORIWAKE_ISOLATED_CAPTURE=value)
+            self.assertEqual(outputs, {"kind": "record", "save": "true", "flags": " ".join(OFF)})
+            self.assertIn(f"`isolated-capture` input is '{value}'", stdout)
+        for value in ("", "true", "false", "nightly"):
+            _, stdout = self.nightly_flags("schedule", {}, YORIWAKE_ISOLATED_CAPTURE=value)
+            self.assertNotIn("::warning", stdout)
 
     def test_an_overriding_event_is_read_before_the_runner_s(self):
         result = self.run_helper("flags", {
@@ -1194,6 +1447,18 @@ class CommandLine(unittest.TestCase):
         self.assertIn("would-be miss", text)
         self.assertEqual(self.outputs()["observations"], "true")
         self.assertTrue((self.state / "observation" / "test" / "observation.json").is_file())
+
+    def test_summary_shows_the_age_the_deepen_step_left(self):
+        (self.state / "map-age").write_text("The restored map was recorded at commit `abc`.\n")
+        result = self.run_helper("summary", {"YORIWAKE_MAP_DIR": str(self.tmp / "maps")})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("\nThe restored map was recorded at commit `abc`.\n", result.stdout)
+
+    def test_flags_are_chosen_when_the_digests_cannot_be_noted(self):
+        (self.state / "digests-before.tsv").mkdir()
+        outputs, stdout = self.nightly_flags("schedule", {}, YORIWAKE_ISOLATED_CAPTURE="nightly")
+        self.assertEqual((outputs["save"], outputs["nightly"]), ("true", "true"))
+        self.assertIn("could not be noted", stdout)
 
     def test_summary_without_a_start_time_reads_nothing_as_this_run_s(self):
         maps = self.tmp / "maps"
@@ -1548,6 +1813,25 @@ class Trusted(unittest.TestCase):
         self.assertIn(f"stopped after {ya.LOOKUP_CAP} of 8", out)
         self.assertEqual(self.github.paths("/zip"), [])
 
+    def test_a_nightly_map_s_run_is_asked_for_however_many_ran_at_its_commit_since(self):
+        key = f"yoriwake-Linux-ci-test--map7-nightly-9001-{KEY_SHA}"
+        name = ya.artifact_name(key)
+        self.github.upload(1, event="schedule", name=name)
+        for n in range(2, 12):
+            self.github.upload(n, event="schedule", name="something-else")
+        self.trusted(matched_key=key)
+        self.assertEqual(self.listed(), f"test-7f007aca\t{DIGEST}\n")
+        self.assertEqual(len(self.github.paths("/artifacts?")), 1)
+
+    def test_the_run_a_nightly_key_names_is_trusted_only_as_the_default_branch_s(self):
+        key = f"yoriwake-Linux-ci-test--map7-nightly-9001-{KEY_SHA}"
+        for field in ({"event": "pull_request"}, {"branch": "feature"}, {"repo_id": "777"},
+                      {"sha": "d" * 40}, {"status": "diverged"}):
+            self.github.upload(1, **{"event": "schedule", "name": ya.artifact_name(key), **field})
+            self.trusted(matched_key=key)
+            self.assertEqual(self.listed(), "", field)
+        self.assertEqual(self.github.paths("/zip"), [])
+
     def test_a_token_without_actions_read_leaves_the_list_empty_and_names_the_permission(self):
         self.github.upload(1)
         self.github.status["/repos/o/r/actions/runs"] = 403
@@ -1722,6 +2006,126 @@ class UploadConditions(unittest.TestCase):
         at = lines.index("  retention-days:")
         default = next(line for line in lines[at:] if line.strip().startswith("default:"))
         self.assertEqual(default.strip(), "default: '90'")
+
+
+@unittest.skipUnless(BASH, "bash is not installed")
+class SaveCheck(unittest.TestCase):
+    """The step before the save, run as the action runs it: a nightly map is saved only when it was
+    recorded in isolation and written whole."""
+
+    ISOLATED = " ".join([*OFF, "-Pyoriwake.isolatedCapture"])
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.maps, self.state = self.tmp / "maps", self.tmp / "state"
+        self.state.mkdir()
+        write_script(self.tmp / "step.sh", step_script("save-check"))
+        git(self.tmp, "init", "-q")
+        git(self.tmp, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false",
+            "commit", "-q", "--allow-empty", "-m", "c")
+        self.before()
+
+    def before(self, *tasks):
+        ya.write_list(self.state / "digests-before.tsv", [f"{task}\t{DIGEST}" for task in tasks])
+
+    def map(self, task, written=True, commit=None):
+        """A map with a digest, one this run wrote unless `written` is false."""
+        place(self.maps, task, {"map-digest": f"sha256 {DIGEST}\n",
+                                "capture-commit": (commit or git(self.tmp, "rev-parse", "HEAD")) + "\n"})
+        if not written:
+            os.utime(self.maps / task / "map-digest", (1, 1))
+
+    def saves(self, nightly="true", flags=ISOLATED, **environment):
+        out = self.tmp / "output"
+        out.write_text("")
+        result = subprocess.run(
+            [BASH, "-e", str(self.tmp / "step.sh")], cwd=self.tmp, capture_output=True, text=True,
+            env={**BASE_ENV, "GITHUB_OUTPUT": str(out), "PYTHON": sys.executable, "NIGHTLY": nightly,
+                 "GITHUB_ACTION_PATH": str(Path(ya.__file__).resolve().parent.parent),
+                 "GITHUB_SHA": git(self.tmp, "rev-parse", "HEAD"), "YORIWAKE_STATE": str(self.state),
+                 "YORIWAKE_MAP_DIR": str(self.maps), "YORIWAKE_FLAGS": flags,
+                 "YORIWAKE_STARTED": "1000", **environment})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.stdout = result.stdout
+        saved = out.read_text() == "save=true\n"
+        self.assertEqual("::warning" in result.stdout, not saved)
+        return saved
+
+    def test_a_first_recording_with_a_digest_is_saved(self):
+        self.map("test-7f007aca")
+        self.assertTrue(self.saves())
+        self.assertTrue(self.saves(flags=self.ISOLATED.replace("-P", "-D")))
+
+    def test_a_map_that_lost_its_digest_stops_the_save(self):
+        self.before("test-7f007aca", "it-0badf00d")
+        self.map("test-7f007aca")
+        place(self.maps, "it-0badf00d", {"coverage.tsv": ""})
+        self.assertFalse(self.saves())
+        self.assertIn("the map of it was not written whole", self.stdout)
+        shutil.rmtree(self.maps)
+        self.assertFalse(self.saves())
+
+    def test_no_map_with_a_digest_is_not_saved(self):
+        self.assertFalse(self.saves())
+        place(self.maps, "test-7f007aca", {"coverage.tsv": ""})
+        self.assertFalse(self.saves())
+
+    def test_restored_maps_this_run_did_not_write_are_not_saved(self):
+        self.before("test-7f007aca")
+        self.map("test-7f007aca", written=False)
+        self.assertFalse(self.saves())
+        self.assertIn("no test task recorded a whole map", self.stdout)
+        self.map("it-0badf00d")
+        self.assertTrue(self.saves())
+
+    def test_a_rewritten_digest_of_an_older_recording_is_not_saved(self):
+        self.before("test-7f007aca")
+        self.map("test-7f007aca", commit="0" * 40)
+        self.assertFalse(self.saves())
+        self.assertIn("no test task recorded a whole map", self.stdout)
+
+    def test_a_restored_map_without_a_digest_does_not_stop_the_save(self):
+        place(self.maps, "it-0badf00d", {"coverage.tsv": ""})
+        self.map("test-7f007aca")
+        self.assertTrue(self.saves())
+
+    def test_a_missing_or_unreadable_note_stops_the_save(self):
+        self.map("test-7f007aca")
+        (self.state / "digests-before.tsv").write_bytes(b"\xff\xfe")
+        self.assertFalse(self.saves())
+        (self.state / "digests-before.tsv").unlink()
+        self.assertFalse(self.saves())
+        self.assertFalse(self.saves(YORIWAKE_STATE=""))
+
+    def test_a_build_that_was_not_asked_for_isolation_is_not_saved(self):
+        self.map("test-7f007aca")
+        self.assertFalse(self.saves(flags=" ".join(OFF)))
+        self.assertIn("did not record in isolation", self.stdout)
+
+    def test_another_run_is_saved_whatever_its_maps(self):
+        for nightly in ("", "false"):
+            self.assertTrue(self.saves(nightly=nightly, flags="", PYTHON="/nowhere/python"))
+
+    def test_another_commit_checked_out_is_not_saved(self):
+        self.map("test-7f007aca")
+        self.assertFalse(self.saves(GITHUB_SHA="0" * 40))
+
+    def test_the_steps_are_given_what_the_nightly_option_reads(self):
+        setup = "${{ steps.setup.outputs.%s }}"
+        isolated = "${{ inputs.isolated-capture }}"
+        for step, wanted in {
+            "setup": {"INPUT_ISOLATED_CAPTURE": isolated},
+            "deepen": {"YORIWAKE_ISOLATED_CAPTURE": isolated,
+                       "YORIWAKE_DEFAULT_BRANCH": "${{ inputs.default-branch }}"},
+            "flags": {"YORIWAKE_ISOLATED_CAPTURE": isolated, "YORIWAKE_MAP_DIR": setup % "map-dir"},
+            "save-check": {"PYTHON": setup % "python", "YORIWAKE_STATE": setup % "state",
+                           "YORIWAKE_MAP_DIR": setup % "map-dir", "YORIWAKE_STARTED": setup % "started",
+                           "NIGHTLY": "${{ steps.flags.outputs.nightly }}",
+                           "YORIWAKE_FLAGS": "${{ steps.build.outputs.flags || steps.flags.outputs.flags }}"},
+        }.items():
+            for name, value in wanted.items():
+                self.assertIn(f"        {name}: {value}", action_step(step), step)
 
 
 class CachedPaths(unittest.TestCase):
@@ -2140,6 +2544,75 @@ class SetupMapDirectory(unittest.TestCase):
     def test_the_map_dir_input_wins(self):
         (self.workspace / "repo" / ".mvn").mkdir()
         self.assertEqual(self.map_dir("maven", "repo/service", "elsewhere"), "elsewhere")
+
+
+@unittest.skipUnless(BASH, "bash is not installed")
+class NightlyChain(unittest.TestCase):
+    """Runs after one another over one cache: the keys the `setup` step makes, the runs that save,
+    and the entry a pull request restores, the newest whose key starts with the restore prefix."""
+
+    A, B = "a" * 40, "b" * 40
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        write_script(self.tmp / "setup-step.sh", step_script("setup"))
+        self.entries = []
+        self.run_number = 100
+
+    def keys(self, commit, value):
+        out = self.tmp / "output"
+        out.write_text("")
+        subprocess.run(
+            [BASH, "-e", str(self.tmp / "setup-step.sh")], cwd=self.tmp, check=True, capture_output=True,
+            env={**BASE_ENV, "GITHUB_OUTPUT": str(out), "RUNNER_TEMP": str(self.tmp),
+                 "GITHUB_ACTION": "yoriwake", "TOOL": "gradle", "INPUT_KEY": "jdk21", "INPUT_MAP_DIR": "",
+                 "INPUT_WORKING_DIRECTORY": ".", "INPUT_ISOLATED_CAPTURE": value, "MAP_FORMAT": "7",
+                 "WORKFLOW": "w", "JOB": "j", "OS": "Linux", "SHA": commit,
+                 "GITHUB_RUN_ID": str(self.run_number)})
+        outputs = dict(line.split("=", 1) for line in out.read_text().splitlines())
+        return outputs["key"], outputs["restore-prefix"]
+
+    def run_event(self, event, commit, value):
+        """The key restored, after saving as the run would."""
+        self.run_number += 1
+        key, prefix = self.keys(commit, value)
+        restored = key if key in self.entries else next(
+            (entry for entry in reversed(self.entries) if entry.startswith(prefix)), None)
+        payload = {"push": push(), "schedule": {}, "pull_request": pull_request()}[event]
+        decision = choose(event, payload, isolated_capture=value == "true",
+                          isolated_nightly=value == "nightly", map_restored=restored is not None)
+        if decision.save and key not in self.entries:
+            self.entries.append(key)
+        return restored
+
+    def test_a_pull_request_after_a_merge_restores_the_nightly_map(self):
+        self.run_event("schedule", self.A, "nightly")
+        self.run_event("push", self.B, "nightly")
+        restored = self.run_event("pull_request", "c" * 40, "nightly")
+        self.assertEqual(restored, f"yoriwake-Linux-w-j-jdk21-map7-nightly-101-{self.A}")
+        self.assertEqual(ya.nightly_run(restored), "101")
+        self.assertEqual(ya.key_commit(restored), self.A)
+
+    def test_a_nightly_run_saves_at_a_commit_a_push_saved_before_the_option(self):
+        self.run_event("push", self.A, "false")
+        self.run_event("schedule", self.A, "nightly")
+        self.assertEqual(self.entries, [f"yoriwake-Linux-w-j-jdk21-map7-{self.A}",
+                                        f"yoriwake-Linux-w-j-jdk21-map7-nightly-102-{self.A}"])
+        restored = self.run_event("pull_request", "c" * 40, "nightly")
+        self.assertEqual(restored, self.entries[1])
+        self.assertEqual(ya.key_commit(restored), self.A)
+
+    def test_a_night_without_a_merge_saves_the_map_it_recorded_too(self):
+        for _ in range(2):
+            self.run_event("schedule", self.A, "nightly")
+        self.assertEqual(self.run_event("pull_request", "c" * 40, "nightly"),
+                         f"yoriwake-Linux-w-j-jdk21-map7-nightly-102-{self.A}")
+
+    def test_every_other_value_keeps_the_key(self):
+        for value in ("true", "false", "", "Nightly"):
+            self.assertEqual(self.keys(self.A, value), (f"yoriwake-Linux-w-j-jdk21-map7-{self.A}",
+                                                        "yoriwake-Linux-w-j-jdk21-map7-"))
 
 
 JUPITER = "[engine:junit-jupiter]"

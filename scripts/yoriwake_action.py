@@ -1,15 +1,19 @@
 """The decisions the yoriwake action makes outside the build.
 
-Seven subcommands, each run by one step of `action.yml` and each reading its facts from the
+Eight subcommands, each run by one step of `action.yml` and each reading its facts from the
 environment:
 
 - `deepen`: fetch the base of the pull request or merge queue run and deepen a shallow clone until
-  selection has a base the restored maps are related to. Answers `history-ready`.
+  selection has a base the restored maps are related to. Answers `history-ready`, and with
+  `isolated-capture: nightly` notes the maps' age for the summary.
 - `trusted`: on a pull request or merge queue run, write the trusted-map list from the digests a
   run of the default branch uploaded for the restored cache entry; an empty list on anything it
   cannot establish.
 - `flags`: choose the run's yoriwake flags from the event, for Gradle or Maven. Answers `kind`,
-  `flags` and `save`.
+  `flags` and `save`, and for a scheduled run with `isolated-capture: nightly` also `nightly`, with
+  a note of which restored maps are whole for `keep`.
+- `keep`: after the build of a scheduled run with `isolated-capture: nightly`, say by its exit code
+  whether the maps may be saved: only ones it recorded in isolation and wrote whole.
 - `summary`: write the job summary from the files this run's test tasks wrote, and stage each
   observation report for upload.
 - `digests`: on a run that saved the map, stage every map's digest for upload as the artifact a
@@ -59,6 +63,10 @@ OWNED_FLAG = re.compile(r"yoriwake\.(select|observe|complement|fullRun|base|trus
 PREFIX = {"gradle": "-P", "maven": "-D"}
 
 
+# Maven ignores the property without its build cache extension.
+NO_BUILD_CACHE = {"gradle": "--no-build-cache", "maven": "-Dmaven.build.cache.enabled=false"}
+
+
 def off(tool: str = "gradle") -> list:
     """Both mode flags, stated on every run that does not select: the command line outranks
     gradle.properties and the environment, where a `yoriwake.select` would otherwise make a
@@ -101,11 +109,21 @@ STAMP = re.compile(r"[0-9a-fA-F]{7,40}")
 MAP_DIR_SUFFIX = re.compile(r"-[0-9a-f]{8}$")
 
 
+# With `isolated-capture: nightly`: how old the first commit a map lacks may be before a pull
+# request's run warns. A schedule that skips weekends stays silent on a Monday.
+NIGHTLY_LATE_DAYS = 4
+
+
 class Decision(NamedTuple):
     kind: str
     flags: list
     save: bool
     warnings: list
+    nightly: bool = False  # the scheduled recording whose maps `keep` checks before the save
+
+
+NO_NIGHTLY_MAP = ("with `isolated-capture: nightly` only a scheduled run saves one, which needs an "
+                  "`on: schedule` trigger in the workflow")
 
 
 class LabelsUnread(Exception):
@@ -177,6 +195,21 @@ def owned_flags(tasks: str, gradle_args: str, maven_args: str = "") -> list:
     return [token for token in words if OWNED_FLAG.search(token)]
 
 
+def repository_default(payload) -> str:
+    """The repository's default branch as the event names it, or an empty string."""
+    try:
+        name = payload["repository"]["default_branch"]
+    except (KeyError, TypeError):
+        return ""
+    return name if isinstance(name, str) else ""
+
+
+def scheduled_elsewhere(default_branch, repository_branch) -> bool:
+    """Whether the `default-branch` input names another branch than the one GitHub runs schedules
+    on. Pull requests trust only runs of the former, so they could use no scheduled run's map."""
+    return bool(default_branch and repository_branch and default_branch != repository_branch)
+
+
 def capture_forks(value: str):
     """`value` as the plugin takes it, a positive 32-bit count or `cores`; None for any other."""
     if value.lower() == "cores":
@@ -188,16 +221,26 @@ def capture_forks(value: str):
 def choose_flags(event, payload, *, observe, isolated_capture, default_branch, map_restored,
                  history_ready, job_total, key, tasks, gradle_args, trusted_list,
                  trusted_listed, trusted_ok, maven_args="", tool="gradle",
-                 queued_labels=None, isolated_capture_forks="") -> Decision:
+                 queued_labels=None, isolated_capture_forks="", isolated_nightly=False,
+                 run_branch="") -> Decision:
     """The run kind, its build flags, and whether the map may be saved, for one event.
 
     `queued_labels` reads the labels of a merge queue entry's pull request, which that event does
     not carry; it is called only once nothing else keeps the run from selecting.
+
+    With `isolated_nightly` a schedule records in isolation and is the only event that saves.
+    `run_branch` is the branch a scheduled run is of, which that event does not carry.
     """
+    repository_branch = run_branch if event == "schedule" else repository_default(payload)
+    elsewhere = isolated_nightly and scheduled_elsewhere(default_branch, repository_branch)
+    nightly = isolated_nightly and not elsewhere
+    unusable = (f"GitHub runs schedules on {repository_branch} only, and pull requests trust maps "
+                f"of the `default-branch` input's {default_branch} only, so "
+                "`isolated-capture: nightly` cannot work here")
     p = PREFIX[tool]
     unselected = off(tool)
     capture, dropped = list(unselected), []
-    if isolated_capture:
+    if isolated_capture or nightly:
         capture.append(f"{p}yoriwake.isolatedCapture")
         forks = capture_forks(isolated_capture_forks)
         if forks:
@@ -216,14 +259,26 @@ def choose_flags(event, payload, *, observe, isolated_capture, default_branch, m
                       "so its legs would share one map")
 
     if event == "schedule":
-        return Decision("record", capture, True, dropped)
+        if elsewhere:
+            return Decision("record", unselected, False, [
+                f"{unusable}: this run records and saves no map"])
+        if nightly:
+            # The pushes at this commit ran the same tests without isolation, and what they left in a
+            # build cache would stand for the recording.
+            capture.append(NO_BUILD_CACHE[tool])
+        return Decision("record", capture, True, dropped, nightly)
 
     if event == "push":
         ref = payload.get("ref") if isinstance(payload, dict) else None
-        default = default_branch
-        if not default and isinstance(payload, dict):
-            default = (payload.get("repository") or {}).get("default_branch") or ""
+        default = default_branch or repository_branch
         if default and ref == f"refs/heads/{default}":
+            if elsewhere:
+                return Decision("record", unselected, True, [
+                    f"{unusable}: this push records and saves as with `false`"])
+            if nightly:
+                # A map saved here would be the newest, and restored in place of the isolated one.
+                return Decision("record", unselected, False, [] if map_restored else [
+                    f"no map was restored, and this push saves none: {NO_NIGHTLY_MAP}"])
             return Decision("record", capture, True, dropped)
         if not default:
             why = "the default branch is unknown (set the `default-branch` input)"
@@ -247,7 +302,8 @@ def choose_flags(event, payload, *, observe, isolated_capture, default_branch, m
                       if event == "merge_group" else
                       "the pull request's base branch could not be read from the event")
     if not map_restored:
-        return record("no map was restored (a cache miss, or the restore failed)")
+        return record("no map was restored (a cache miss, or the restore failed)"
+                      + (f"; {NO_NIGHTLY_MAP}" if nightly else ""))
     if history_ready is not True:
         return record(f"the history is not ready: no merge base with origin/{base}, or a "
                       "restored map's capture commit is not on it")
@@ -384,6 +440,49 @@ def deepen(base, map_dir, cwd) -> History:
     return History(False, step, notes, tuple(repeats))
 
 
+class Behind(NamedTuple):
+    """How far a base branch is ahead of a map."""
+    commit: str
+    count: int
+    exact: bool  # False when a shallow clone ends before the map's commit: `count` is a minimum
+    since: int | None  # when the oldest of those commits was committed
+
+
+def behind(cwd, base, commit) -> Behind | None:
+    """The commits `base` gained after `commit`, a merged pull request counting as one."""
+    status, out = _git(cwd, "log", "--first-parent", "--format=%ct %P",
+                       f"{commit}..refs/remotes/origin/{base}")
+    if status != 0:
+        return None
+    gained = [line.split() for line in out.splitlines()]
+    if not gained:
+        return Behind(commit, 0, True, None)
+    when, *parents = gained[-1]
+    return Behind(commit, len(gained), bool(parents), int(when))
+
+
+def map_age(cwd, base, commits, now, scheduled):
+    """What the job summary says of the age of the maps captured at `commits`, and a warning when
+    a scheduled run should have recorded since, which `scheduled` says `base` has; either can be
+    empty.
+
+    The line is about the oldest map. The warning is about the newest: a map left by a test task
+    that no longer exists stays old although every night records.
+    """
+    found = [behind(cwd, base, commit) for commit in sorted(set(commits))]
+    if not found or None in found:
+        return "", ""
+    oldest, newest = max(found, key=lambda b: b.count), min(found, key=lambda b: b.count)
+    which = "The restored map was" if len(found) == 1 else "The oldest of the restored maps was"
+    line = (f"{which} recorded at commit {code(oldest.commit[:12])}; {code(base)} is "
+            f"{'' if oldest.exact else 'at least '}{plural(oldest.count, 'commit')} ahead of it.")
+    late = scheduled and newest.since is not None and now - newest.since > NIGHTLY_LATE_DAYS * 86400
+    return line, (
+        f"{base} moved on from the newest restored map more than {NIGHTLY_LATE_DAYS} days ago and no "
+        "scheduled run has saved one since: check that the workflow's schedule is enabled and that "
+        "its runs save a map" if late else "")
+
+
 # --- the trusted-map list ------------------------------------------------------------------------
 
 
@@ -466,6 +565,13 @@ def key_commit(key: str):
     """The commit the cache key names: the action ends every key with the saving run's commit."""
     commit = key.rsplit("-", 1)[-1]
     return commit if SHA.fullmatch(commit) else None
+
+
+def nightly_run(key: str):
+    """The run a nightly map's key names, or None for any other key. Asked for directly, since any
+    number of later scheduled runs can share its commit."""
+    found = re.search(r"-nightly-([0-9]{1,18})-[0-9a-f]{40}$", key)
+    return found[1] if found else None
 
 
 def find_trusted(github: GitHub, *, name: str, branch: str, repo_id: str, events, head_sha: str,
@@ -1054,15 +1160,17 @@ def failures_section(runs, *, elsewhere, base: str, default_branch: str, recorde
 # --- the summary's text --------------------------------------------------------------------------
 
 
-def summarise(map_dir, since, commit, kind, flags, warnings, stage_dir, failing=()):
+def summarise(map_dir, since, commit, kind, flags, warnings, stage_dir, failing=(), age=""):
     """The job summary's markdown, and the observation reports staged for upload. `failing` is the
-    section on the failing tests."""
+    section on the failing tests, `age` the line on how old the restored map is."""
     map_dir, stage_dir = Path(map_dir), Path(stage_dir)
     lines = ["### yoriwake", "", *failing]
     asked = f"**{kind}**" if kind else "**record** (no flags were chosen)"
     lines.append(f"Commit `{cell(commit)}`. Run kind the action asked for: {asked}"
                  + (f", with `{cell(flags)}`." if flags else "."))
     lines.append("")
+    if age:
+        lines += [age, ""]
     staged, observations, unreadable = [], [], []
     task_dirs = sorted(p for p in map_dir.iterdir() if p.is_dir()) if map_dir.is_dir() else []
     if not task_dirs:
@@ -1204,8 +1312,25 @@ def read_queued_labels(payload) -> set:
         raise LabelsUnread(str(error)) from error
 
 
+def isolated_nightly() -> bool:
+    return os.environ.get("YORIWAKE_ISOLATED_CAPTURE", "") == "nightly"
+
+
+def digests_note() -> Path | None:
+    state = state_dir()
+    return state / "digests-before.tsv" if state is not None else None
+
+
+def map_directory() -> Path:
+    return Path(os.environ.get("YORIWAKE_MAP_DIR", ".gradle/yoriwake"))
+
+
 def run_flags():
     name, payload = event()
+    isolated = os.environ.get("YORIWAKE_ISOLATED_CAPTURE", "")
+    if isolated not in ("", "true", "false", "nightly"):
+        warn(f"the `isolated-capture` input is '{isolated}'; it takes true, false or nightly, and "
+             "counts as false")
     try:
         job_total = int(os.environ.get("YORIWAKE_JOB_TOTAL") or "1")
     except ValueError:
@@ -1228,12 +1353,68 @@ def run_flags():
         trusted_listed=listed_any(os.environ.get("YORIWAKE_TRUSTED_LIST", "")),
         trusted_ok=os.environ.get("YORIWAKE_TRUSTED_OUTCOME") == "success",
         queued_labels=read_queued_labels,
+        isolated_nightly=isolated_nightly(),
+        run_branch=os.environ.get("GITHUB_REF_NAME", ""),
     )
     for message in decision.warnings:
         warn(message)
     print(f"yoriwake: {decision.kind} {' '.join(decision.flags)}".rstrip())
     set_outputs(kind=decision.kind, flags=" ".join(decision.flags),
                 save="true" if decision.save else "false")
+    if decision.nightly:
+        set_outputs(nightly="true")
+        try:
+            write_list(digests_note(), collect_digests(map_directory()))
+        except (OSError, AttributeError) as error:
+            print(f"yoriwake: the restored maps' digests could not be noted ({error})")
+
+
+def run_keep():
+    """Exits 1 when the maps of a nightly run must not be saved, and says why.
+
+    The plugin removes a map's digest before it writes the map and puts it back last, so a digest
+    that is gone is a write that stopped halfway.
+    """
+    def refuse(why):
+        warn(f"{why}, so this run saves no map and pull requests keep the last one saved")
+        return 1
+
+    flags = os.environ.get("YORIWAKE_FLAGS", "").split()
+    if not any(flag[2:] == "yoriwake.isolatedCapture" for flag in flags):
+        return refuse("the build did not record in isolation")
+    map_dir = map_directory()
+    note = digests_note()
+    try:
+        before = {line.split("\t")[0] for line in parse_trusted_list(note.read_text(encoding="utf-8"))}
+    except (OSError, UnicodeDecodeError, AttributeError):
+        return refuse("which maps were whole before the build is not known")
+    after = {line.split("\t")[0] for line in collect_digests(map_dir)}
+    lost = sorted(before - after)
+    if lost:
+        return refuse(f"the map of {', '.join(task_label(task) for task in lost)} was not written whole")
+    started = os.environ.get("YORIWAKE_STARTED", "")
+    since = float(started) if started.isdigit() else None
+    # A run whose records were thrown away, as after a test JVM that crashed, can still rewrite the
+    # older map's digest. Only a whole recording names its own commit.
+    stamps, commit = capture_stamps(map_dir), os.environ.get("GITHUB_SHA", "")
+    if not any(fresh(map_dir / task / "map-digest", since) and stamps.get(task) == commit for task in after):
+        return refuse("no test task recorded a whole map of this commit")
+    return 0
+
+
+def note_map_age(base, payload):
+    """Leaves the line on the restored maps' age for the summary. Decides nothing."""
+    default = os.environ.get("YORIWAKE_DEFAULT_BRANCH", "").strip()
+    repository_branch = repository_default(payload)
+    if scheduled_elsewhere(default, repository_branch):
+        return
+    state = state_dir()
+    line, late = map_age(os.getcwd(), base, capture_stamps(map_directory()).values(), time.time(),
+                         scheduled=base == (default or repository_branch))
+    if line and state is not None:
+        (state / "map-age").write_text(line + "\n", encoding="utf-8")
+    if late:
+        warn(late)
 
 
 def run_deepen():
@@ -1243,7 +1424,7 @@ def run_deepen():
     ready = False
     try:
         base = selection_base(name, payload)
-        history = deepen(base, Path(os.environ.get("YORIWAKE_MAP_DIR", ".gradle/yoriwake")),
+        history = deepen(base, map_directory(),
                          os.getcwd())
         for note in history.notes:
             print(f"yoriwake: {note}")
@@ -1252,6 +1433,11 @@ def run_deepen():
         ready = history.ready
     finally:
         set_outputs(history_ready="true" if ready else "false")
+    if ready and isolated_nightly():
+        try:
+            note_map_age(base, payload)
+        except Exception as error:  # a failed step would take the run's selection with it
+            print(f"yoriwake: the age of the restored map is not known ({type(error).__name__})")
 
 
 def rate_limited(error: urllib.error.HTTPError) -> bool:
@@ -1285,7 +1471,7 @@ def run_trusted():
         branch = os.environ.get("YORIWAKE_DEFAULT_BRANCH", "").strip()
         if not branch and isinstance(payload, dict):
             branch = (payload.get("repository") or {}).get("default_branch") or ""
-        events, run_id = TRUSTED_EVENTS, None
+        events, run_id = TRUSTED_EVENTS, nightly_run(key)
     else:
         # A dispatched test of the action plays the default branch with the branch it was
         # dispatched from, and trusts only what its own run uploaded.
@@ -1334,7 +1520,7 @@ def run_trusted():
 
 def run_digests():
     key = os.environ.get("YORIWAKE_CACHE_KEY", "")
-    lines = collect_digests(Path(os.environ.get("YORIWAKE_MAP_DIR", ".gradle/yoriwake")))
+    lines = collect_digests(map_directory())
     stage = (state_dir() or Path(".")) / "digests"
     stage.mkdir(parents=True, exist_ok=True)
     write_list(stage / LIST_MEMBER, lines)
@@ -1352,7 +1538,7 @@ def stash_dir() -> Path | None:
 
 
 def run_stash():
-    map_dir = Path(os.environ.get("YORIWAKE_MAP_DIR", ".gradle/yoriwake"))
+    map_dir = map_directory()
     stash = stash_dir()
     if stash is None or not map_dir.is_dir():
         return
@@ -1368,7 +1554,7 @@ def run_stash():
 
 
 def run_unstash():
-    map_dir = Path(os.environ.get("YORIWAKE_MAP_DIR", ".gradle/yoriwake"))
+    map_dir = map_directory()
     stash = stash_dir()
     if stash is None or not stash.is_dir():
         return
@@ -1448,15 +1634,21 @@ def run_summary():
     code, commit = _git(os.getcwd(), "rev-parse", "HEAD")
     if code != 0:
         commit = os.environ.get("GITHUB_SHA", "unknown")
+    age = ""
+    if state is not None:
+        try:
+            age = (state / "map-age").read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError):
+            pass
     stage = (state or Path(".")) / "observation"
-    map_dir = Path(os.environ.get("YORIWAKE_MAP_DIR", ".gradle/yoriwake"))
+    map_dir = map_directory()
     try:
         failing = failing_tests(map_dir, since)
     except Exception as error:  # whatever a file holds, the rest of the summary is written
         failing = [f"The failing tests could not be sorted ({type(error).__name__}).", ""]
     text, staged = summarise(
         map_dir, since, commit, os.environ.get("YORIWAKE_KIND", ""),
-        os.environ.get("YORIWAKE_FLAGS", ""), warnings, stage, failing)
+        os.environ.get("YORIWAKE_FLAGS", ""), warnings, stage, failing, age)
     target = os.environ.get("GITHUB_STEP_SUMMARY")
     if target:
         with open(target, "a", encoding="utf-8") as handle:
@@ -1477,7 +1669,7 @@ def run_summary():
 
 COMMANDS = {"flags": run_flags, "deepen": run_deepen, "trusted": run_trusted,
             "summary": run_summary, "digests": run_digests, "stash": run_stash,
-            "unstash": run_unstash}
+            "unstash": run_unstash, "keep": run_keep}
 
 
 def main(argv):
@@ -1487,8 +1679,7 @@ def main(argv):
     # A Windows runner's code page cannot print every branch name, and a failed print would stop
     # the step before its outputs.
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    COMMANDS[argv[1]]()
-    return 0
+    return COMMANDS[argv[1]]() or 0
 
 
 if __name__ == "__main__":
